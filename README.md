@@ -9,6 +9,8 @@
 
 ## 一、快速开始
 
+> **不想装 Python？** 直接下载打包版（见「六、打包成 exe」）：`XinyuehuPet-Setup.zip` 解压后运行安装程序；或 `XinyuehuPet-portable.zip` 解压即用。
+
 ### 1. 安装 Python 与运行时（一次性）
 
 需要 **Python 3.10+（Windows x64）**，建议 3.14。第三方运行时体积较大（约 900MB），
@@ -99,19 +101,57 @@ python app_qt\setup_voice_model.py
 
 ---
 
-## 六、文件结构
+## 六、打包成 exe（免安装 Python）
+
+> **推荐用打包版**：无需 Python、无需装依赖，双击即可安装/运行。
+
+### 方式 A：安装版（推荐）
+
+在仓库 Releases 下载 `XinyuehuPet-Setup.zip`，解压后运行其中的 `XinyuehuPet-Setup.exe`：
+
+1. 点击「开始安装」
+2. 程序安装到 `%LOCALAPPDATA%\Programs\XinyuehuPet`
+3. 自动创建桌面快捷方式与开始菜单项，并启动桌宠
+4. 之后从桌面「心月狐桌宠」快捷方式启动；安装目录里的 `uninstall.bat` 可卸载（保留设置）
+
+> 安装程序由 PyInstaller 打包（PySide6 + 便携版 zip），**无需联网**。
+
+### 方式 B：便携版（绿色）
+
+下载 `XinyuehuPet-portable.zip`，解压到任意目录，双击 `XinyuehuPet.exe` 即可。
+
+### 从源码自行打包
+
+```powershell
+python -m pip install pyinstaller
+python -X utf8 build_tool\build.py
+```
+
+产物在 `dist\`：便携版目录、`XinyuehuPet-portable.zip`、`XinyuehuPet-Setup\`（安装程序目录）及 `XinyuehuPet-Setup.zip`。
+（打包需要本地已有运行时：`app\pylib_qt`、`app\voice\pylib`、`app\voice\models`。）
+
+### 打包版的用户数据位置
+
+| 内容 | 位置 |
+| --- | --- |
+| 程序（安装版） | `%LOCALAPPDATA%\Programs\XinyuehuPet` |
+| 设置 / API Key / 对话记忆 | `%APPDATA%\XinyuehuPet\userdata` |
+| 日志 | `%LOCALAPPDATA%\XinyuehuPet\logs` |
+
+---
+
+## 七、文件结构
 ```
 D:\pet（仓库根）
 ├─ 1.png                     ← 原始头像（未改动）
-├─ 启动桌宠.vbs / 启动桌宠.bat
+├─ 启动桌宠.vbs / 启动桌宠.bat  ← 源码运行方式
 ├─ README.md
-├─ .gitignore                ← 忽略 依赖/模型/用户数据/日志/缓存
+├─ .gitignore                ← 忽略 依赖/模型/用户数据/日志/缓存/打包产物
 ├─ app\
 │  ├─ assets\                ← 立绘、图标、预览图
 │  ├─ voice\
 │  │  ├─ tts_server.py       ← edge-tts 语音合成服务
 │  │  ├─ stt_server.py       ← SenseVoice 听写服务
-│  │  ├─ setup_voice_model.py← 下载 SenseVoice 模型（可选）
 │  │  ├─ pylib\              ← (不提交) 语音依赖
 │  │  └─ models\             ← (不提交) 语音模型
 │  ├─ pylib_qt\              ← (不提交) PySide6 运行时
@@ -121,15 +161,19 @@ D:\pet（仓库根）
 │  ├─ qt_pet.py              ← 桌宠主程序
 │  ├─ persona.js             ← 心月狐人设/知识（备用数据源）
 │  ├─ launch_qt.pyw          ← 无窗口启动器
+│  ├─ setup_voice_model.py   ← 下载 SenseVoice 模型（可选）
 │  ├─ make_preview.py        ← 生成 README 预览图
 │  └─ 自我测试.py            ← 一键自测（20 项）
+├─ build_tool\
+│  ├─ build.py               ← 一键打包（PyInstaller + 安装程序）
+│  └─ make_installer_exe.py  ← 生成便携 zip 与单文件安装程序
 └─ tests\
    └─ test_qt_pet.py         ← 单元测试（13 项）
 ```
 
 ---
 
-## 七、自测
+## 八、自测
 
 ```powershell
 # 单元测试（人设解析、DeepSeek 请求格式、配置持久化）13 项
@@ -143,7 +187,7 @@ python -X utf8 app_qt\自我测试.py
 
 ---
 
-## 八、常见问题
+## 九、常见问题
 1. **听不到声音** → 设置里「试听一句」；检查系统音量、输出设备；「语音回复」需为“自动”。
 2. **麦克风没反应** → 系统设置 → 隐私和安全性 → 麦克风，允许 Python；确认默认输入设备。
 3. **提示 API Key 无效** → 重新粘贴（没有多余空格）；确认模型权限与余额。

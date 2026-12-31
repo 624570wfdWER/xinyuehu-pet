@@ -45,7 +45,25 @@ def _decode_wav(wav_bytes):
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XINYUE_STT_PORT", "17323"))
-MODEL_DIR = os.environ.get("XINYUE_STT_MODEL_DIR") or os.path.join(HERE, "models", "sense-voice")
+
+
+def _find_model_dir():
+    """模型查找顺序：环境变量 → 本目录 → %APPDATA%、%LOCALAPPDATA% 下的用户数据目录。"""
+    cands = []
+    env = os.environ.get("XINYUE_STT_MODEL_DIR")
+    if env:
+        cands.append(env)
+    cands.append(os.path.join(HERE, "models", "sense-voice"))
+    for base in (os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            cands.append(os.path.join(base, "XinyuehuPet", "models", "sense-voice"))
+    for d in cands:
+        if os.path.exists(os.path.join(d, "model.int8.onnx")) and os.path.exists(os.path.join(d, "tokens.txt")):
+            return d
+    return cands[0] if cands else os.path.join(HERE, "models", "sense-voice")
+
+
+MODEL_DIR = _find_model_dir()
 MODEL_ONNX = os.path.join(MODEL_DIR, "model.int8.onnx")
 TOKENS = os.path.join(MODEL_DIR, "tokens.txt")
 

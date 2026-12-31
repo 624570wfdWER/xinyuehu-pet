@@ -24,3 +24,9 @@ venv/
 .env
 .env.*
 node_modules/
+
+# ---------- 打包产物（本地生成，发布时上传到 GitHub Releases） ----------
+dist/
+build/
+_tools/
+*.spec

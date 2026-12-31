@@ -17,15 +17,56 @@ import sys
 import os
 
 APP_QT_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.dirname(APP_QT_DIR)
+ROOT_DIR = os.path.dirname(APP_QT_DIR) if not getattr(sys, "frozen", False) else os.path.dirname(sys.executable)
+RES_DIR = getattr(sys, "_MEIPASS", ROOT_DIR)                      # 打包后资源在 _internal
+APP_DIR = os.path.join(RES_DIR, "app")
 
 # ---- 可选本地依赖路径（不随仓库提供时，用环境变量指向你自己的安装） ----
-QT_LIB = os.environ.get("XINYUE_QT_LIB") or os.path.join(ROOT_DIR, "app", "pylib_qt")
+QT_LIB = os.environ.get("XINYUE_QT_LIB") or os.path.join(APP_DIR, "pylib_qt")
 if os.path.isdir(QT_LIB) and QT_LIB not in sys.path:
     sys.path.insert(0, QT_LIB)
-VOICE_DIR = os.environ.get("XINYUE_VOICE_DIR") or os.path.join(ROOT_DIR, "app", "voice")
+VOICE_DIR = os.environ.get("XINYUE_VOICE_DIR") or os.path.join(APP_DIR, "voice")
 if os.path.isdir(VOICE_DIR) and VOICE_DIR not in sys.path:
     sys.path.insert(0, VOICE_DIR)
+
+
+def _writable_data_dir():
+    """打包运行时用户数据放 %APPDATA%\\XinyuehuPet（不可写时退回 %LOCALAPPDATA% / 用户目录）；源码运行仍用 app/。"""
+    if getattr(sys, "frozen", False):
+        for base in (os.environ.get("APPDATA"), os.environ.get("LOCALAPPDATA"), os.path.expanduser("~")):
+            if not base:
+                continue
+            cand = os.path.join(base, "XinyuehuPet")
+            try:
+                os.makedirs(os.path.join(cand, "userdata"), exist_ok=True)
+                probe = os.path.join(cand, "userdata", ".write_test")
+                with open(probe, "w") as f:
+                    f.write("ok")
+                os.remove(probe)
+                return cand
+            except Exception:
+                continue
+        return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "XinyuehuPet")
+    return os.path.join(ROOT_DIR, "app")
+
+
+def _log_dir():
+    """日志目录：打包运行时放 %LOCALAPPDATA%\\XinyuehuPet\\logs；源码运行仍用 app/logs。"""
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "XinyuehuPet", "logs")
+    return os.path.join(ROOT_DIR, "app", "logs")
+
+
+def _model_dirs():
+    """模型查找顺序：环境变量 → 安装目录 → 用户目录。"""
+    dirs = []
+    env = os.environ.get("XINYUE_STT_MODEL_DIR")
+    if env:
+        dirs.append(env)
+    dirs.append(os.path.join(VOICE_DIR, "models", "sense-voice"))
+    dirs.append(os.path.join(_writable_data_dir(), "models", "sense-voice"))
+    return dirs
 
 import base64
 import json
@@ -46,9 +87,10 @@ from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QUrl, QSize, QRect, QByt
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QBrush, QLinearGradient, QRadialGradient, QFontMetrics
 
 # ---------- 路径 ----------
-ASSETS = os.path.join(ROOT_DIR, "app", "assets")
-LOG_DIR = os.path.join(ROOT_DIR, "app", "logs")
-USER_DIR = os.path.join(ROOT_DIR, "app", "userdata")
+ASSETS = os.path.join(APP_DIR, "assets")
+LOG_DIR = _log_dir()
+DATA_DIR = _writable_data_dir()
+USER_DIR = os.path.join(DATA_DIR, "userdata")
 CONFIG_FILE = os.path.join(USER_DIR, "config.json")
 WIN_FILE = os.path.join(USER_DIR, "pet-window.json")
 HISTORY_FILE = os.path.join(USER_DIR, "history.json")
@@ -189,7 +231,16 @@ DEFAULT_CONFIG = {
 
 
 def load_config():
-    os.makedirs(USER_DIR, exist_ok=True)
+    try:
+        os.makedirs(USER_DIR, exist_ok=True)
+    except Exception as e:
+        log("load_config: cannot create user dir:", e)
+        globals()["USER_DIR"] = os.path.join(tempfile.gettempdir(), "XinyuehuPet", "userdata")
+        globals()["CONFIG_FILE"] = os.path.join(USER_DIR, "config.json")
+        try:
+            os.makedirs(USER_DIR, exist_ok=True)
+        except Exception as e2:
+            log("load_config: temp fallback failed too:", e2)
     cfg = dict(DEFAULT_CONFIG)
     try:
         with open(CONFIG_FILE or os.path.join(USER_DIR, "config.json"), "r", encoding="utf-8") as f:
@@ -327,6 +378,8 @@ class Voice:
             return True
         try:
             env = dict(os.environ, XINYUE_TTS_PORT=str(TTS_PORT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            if os.path.isdir(os.path.join(VOICE_DIR, "pylib")) and not env.get("XINYUE_VOICE_PYLIB"):
+                env["XINYUE_VOICE_PYLIB"] = os.path.join(VOICE_DIR, "pylib")
             self.tts_proc = subprocess.Popen(
                 [self.python, "-X", "utf8", os.path.join(VOICE_DIR, "tts_server.py")],
                 cwd=VOICE_DIR, env=env, creationflags=0x08000000,
@@ -341,12 +394,21 @@ class Voice:
         if self.stt_alive():
             return True
         try:
-            env = dict(os.environ, XINYUE_STT_PORT=str(STT_PORT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            # 模型目录按顺序探测，把找到的第一个传给 stt_server.py
+            model_dir = next((d for d in _model_dirs() if os.path.exists(os.path.join(d, "model.int8.onnx"))), None)
+            if model_dir is None:
+                log("stt model not found in:", _model_dirs())
+                return False
+            env = dict(os.environ, XINYUE_STT_PORT=str(STT_PORT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+                       XINYUE_STT_MODEL_DIR=model_dir)
+            # 源码运行时显式带上 app/voice 作为依赖目录（打包后使用内嵌目录）
+            if os.path.isdir(os.path.join(VOICE_DIR, "pylib")) and not env.get("XINYUE_VOICE_PYLIB"):
+                env["XINYUE_VOICE_PYLIB"] = os.path.join(VOICE_DIR, "pylib")
             self.stt_proc = subprocess.Popen(
                 [self.python, "-X", "utf8", os.path.join(VOICE_DIR, "stt_server.py")],
                 cwd=VOICE_DIR, env=env, creationflags=0x08000000,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            log("stt server started pid", self.stt_proc.pid)
+            log("stt server started pid", self.stt_proc.pid, "model", model_dir)
             return True
         except Exception as e:
             log("start_stt failed:", e)
