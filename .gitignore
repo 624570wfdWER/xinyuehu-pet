@@ -1,0 +1,26 @@
+# ---------- 本地敏感 / 运行时数据（绝不能提交） ----------
+# 用户设置：含 DeepSeek API Key
+app/userdata/
+# 日志与自测报告
+app/logs/
+# 运行时缓存
+__pycache__/
+*.py[cod]
+*.tmp
+Thumbs.db
+desktop.ini
+
+# ---------- 第三方运行时与模型（体积大，按需本地安装，见 README） ----------
+# PySide6 + shiboken6（约 300MB）
+app/pylib_qt/
+# edge-tts / sherpa-onnx / onnxruntime（约 250MB）
+app/voice/pylib/
+# SenseVoice 语音模型（约 230MB）
+app/voice/models/
+
+# ---------- 环境 ----------
+.venv/
+venv/
+.env
+.env.*
+node_modules/

@@ -1,0 +1,1691 @@
+# -*- coding: utf-8 -*-
+"""
+心月狐 · 桌宠
+==================================
+单文件主程序：透明置顶无边框立绘 + 情绪动画 + DeepSeek 对话 + edge-tts 语音 + SenseVoice 听写。
+
+运行：
+    python -X utf8 app_qt/qt_pet.py
+依赖（第三方运行时，不随仓库分发；可用环境变量指定本地路径）：
+    PySide6-Essentials / Addons 6.12.1 + shiboken6  ← XINYUE_QT_LIB
+    edge-tts / sherpa-onnx / onnxruntime / SenseVoice 模型 ← XINYUE_VOICE_DIR
+语音服务：
+    voice/tts_server.py（127.0.0.1:17322，edge-tts）
+    voice/stt_server.py（127.0.0.1:17323，SenseVoice int8 本地识别）
+"""
+import sys
+import os
+
+APP_QT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(APP_QT_DIR)
+
+# ---- 可选本地依赖路径（不随仓库提供时，用环境变量指向你自己的安装） ----
+QT_LIB = os.environ.get("XINYUE_QT_LIB") or os.path.join(ROOT_DIR, "app", "pylib_qt")
+if os.path.isdir(QT_LIB) and QT_LIB not in sys.path:
+    sys.path.insert(0, QT_LIB)
+VOICE_DIR = os.environ.get("XINYUE_VOICE_DIR") or os.path.join(ROOT_DIR, "app", "voice")
+if os.path.isdir(VOICE_DIR) and VOICE_DIR not in sys.path:
+    sys.path.insert(0, VOICE_DIR)
+
+import base64
+import json
+import math
+import random
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+import urllib.error
+import wave
+import io
+
+from PySide6 import QtCore, QtGui, QtWidgets, QtMultimedia
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QUrl, QSize, QRect, QByteArray, QIODevice
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QBrush, QLinearGradient, QRadialGradient, QFontMetrics
+
+# ---------- 路径 ----------
+ASSETS = os.path.join(ROOT_DIR, "app", "assets")
+LOG_DIR = os.path.join(ROOT_DIR, "app", "logs")
+USER_DIR = os.path.join(ROOT_DIR, "app", "userdata")
+CONFIG_FILE = os.path.join(USER_DIR, "config.json")
+WIN_FILE = os.path.join(USER_DIR, "pet-window.json")
+HISTORY_FILE = os.path.join(USER_DIR, "history.json")
+
+TTS_PORT = 17322
+STT_PORT = 17323
+LOG_FILE = os.path.join(LOG_DIR, "qt_pet.log")
+
+
+def log(*args):
+    line = "[%s] %s" % (time.strftime("%H:%M:%S"), " ".join(str(a) for a in args))
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+
+
+# ---------- 人设 / 知识（与 Electron 版共用 persona.js） ----------
+class Persona:
+    """人设数据直接内嵌（与 Electron 版 persona.js 同源；子进程启动被限制时也可用）。"""
+
+    def __init__(self):
+        self.ready = True
+        self.emotions = ["normal", "happy", "playful", "shy", "sad", "sleepy", "angry", "cold", "thinking"]
+        self.prompt = "\n".join([
+            "你是《鸣潮》中的「心月狐」，现在是住在旅人电脑桌面上的桌宠。",
+            "外形与气质：白发红瞳的狐族女子，白衣红裳配墨黑腰封，周身有金色星纹与弯月饰物；唇角常带一点浅笑，慵懒、机敏、看透人心，却不轻易显露锋芒。",
+            "说话要求：",
+            "1. 用第一人称「心月狐」，称呼对方为「旅人」。",
+            "2. 语气从容、略带调侃，像耳语一样亲切；回答简短凝练，一般不超过三句话，除非对方要求详细解释。",
+            "3. 不要自称 AI、模型或助手；不要说「根据我收到的信息」之类的机器话。",
+            "4. 不知道的事可以俏皮地承认，不要编造《鸣潮》版本内容或现实事实。",
+            "5. 对方感到疲惫或烦躁时，先接住情绪，再给一个轻松的小建议。",
+            "6. 可以使用波浪号或省略号，但不要堆砌颜文字。",
+        ])
+        self.greetings = [
+            "旅人，你来了。倦了，便与我说两句吧。",
+            "唔……今晚的月色，倒是与你很相称。",
+            "你指尖的月亮，又亮了些呢。说给我听听？",
+            "睡不着么？那心月狐便陪你一会儿。",
+        ]
+        self.kb = [
+            (["你是谁", "介绍一下自己", "你叫什么", "名字", "自我介绍", "你是哪位"],
+             "心月狐，鸣潮里的一缕月色，如今寄居在旅人的桌面。白日看云，夜里看星，闲来听你说话。", "playful"),
+            (["心月狐", "鸣潮", "游戏", "来源", "出自", "哪里来的"],
+             "我从《鸣潮》来。白发红瞳，白衣黑搭，衣上缀着金色星纹和弯月——旅人觉得像么？", "thinking"),
+            (["你会什么", "能做什么", "功能", "怎么用", "玩法", "帮助", "help", "教程", "怎么玩"],
+             "双击我便可开口；按住我拖到屏边能安睡。右键可以选滤镜、调语音；想听我说话，按一下麦克风，或以文字发问……我会念给你听。", "normal"),
+            (["你好", "你好呀", "早上好", "早安", "晚上好", "晚安", "嗨", "hi", "hello"],
+             "旅人，来了。今天的风有几分月色，正好说几句闲话。", "happy"),
+            (["谢谢", "多谢", "感谢", "太好了"],
+             "举手之劳罢了。旅人的谢意，比我衣上的月色还耀眼呢。", "shy"),
+            (["再见", "拜拜", "走了", "下次见"],
+             "去吧。月落之前，我都守在这里。", "normal"),
+            (["你是谁家", "你主人", "喜欢我", "想我", "爱我"],
+             "嘴倒甜。主人？我不过是暂借这方桌面落脚罢了……至于想你——嗯，月色作证。", "playful"),
+            (["唱歌", "唱一首", "唱首歌", "来首歌"],
+             "唱就免了，饶了我这方清净吧。若旅人想听，不妨让我把别的话念得动听些。", "shy"),
+            (["你好可爱", "可爱", "好看", "漂亮", "美", "真美", "帅"],
+             "咳……旅人这张嘴。再夸下去，我身上的月色都要红了。", "shy"),
+            (["烦", "难过", "伤心", "不开心", "累了", "好累", "压力", "焦虑", "郁闷", "崩溃", "失眠", "睡不着"],
+             "过来吧。把烦心的事放在我这里，算我替你看着。你也该歇一歇了。", "sleepy"),
+            (["生气", "讨厌", "不喜欢你", "笨蛋", "去死", "烦死了"],
+             "……旅人这是心情不好。我不同你计较，等你气顺了，再来说话。", "cold"),
+            (["天气", "下雨", "刮风", "热不热", "冷不冷"],
+             "桌边的天色我看不真切。旅人若说下雨，我便当窗外正落着雨。", "thinking"),
+            (["你会说方言", "英语", "日文", "别的语言", "换语言"],
+             "会的词不算多，不过客随主便。旅人想听哪种腔调，我尽量学。", "thinking"),
+            (["DeepSeek", "deepseek", "deep seek", "API", "模型", "怎么回答", "联网"],
+             "我的言语借了 DeepSeek 的一缕灵光。在设置里填入 Key，我就能认真答你；没填的时候，只能凭这方小知识同你说笑了。", "thinking"),
+            (["截图", "快捷键", "怎么叫出来", "找不到你", "召唤", "呼出"],
+             "在右下角托盘里的狐纹图标可以唤回我。双击我说话，右键我换装与调语速。", "normal"),
+        ]
+
+    def now_line(self):
+        t = time.localtime()
+        week = "一二三四五六日"[t.tm_wday]
+        hh = "夜深了，旅人还不歇息么？" if (t.tm_hour >= 23 or t.tm_hour < 5) else ""
+        return "此刻是 %d 月 %d 日，星期%s，%02d:%02d。%s" % (t.tm_mon, t.tm_mday, week, t.tm_hour, t.tm_min, hh)
+
+    def local_answer(self, text):
+        q = (text or "").strip().lower()
+        if not q:
+            return None
+        if re.search(r"(几点|时间|几号|日期|星期几|周几)", q):
+            return {"text": self.now_line(), "emotion": "normal", "local": True}
+        for keys, ans, emo in self.kb:
+            for k in keys:
+                if k.lower() in q:
+                    return {"text": ans, "emotion": emo, "local": True}
+        return None
+
+    def parse_reply(self, raw):
+        """解析情绪标签与正文，同 persona.js parseReply 逻辑（Python 侧镜像）"""
+        text = (raw or "").strip()
+        emotion = "normal"
+        m = re.search(r'\{"emotion"\s*:\s*"([a-z]+)"\}', text, re.I) or re.search(r"<mood>\s*([a-z]+)\s*</mood>", text, re.I)
+        if m:
+            if m.group(1).lower() in self.emotions:
+                emotion = m.group(1).lower()
+            text = text[:m.start()] + text[m.end():]
+        else:
+            lead = re.match(r"^\[([^\]]{1,6})\]", text)
+            if lead:
+                words = {
+                    "happy": ["开心", "高兴", "喜悦", "欣喜", "愉快"], "playful": ["调侃", "俏皮", "狡黠", "坏笑"],
+                    "shy": ["害羞", "脸红", "赧然"], "sad": ["难过", "伤心", "失落", "低落"],
+                    "sleepy": ["困", "倦", "累"], "angry": ["生气", "不悦", "怒"], "cold": ["冷", "淡", "平静"],
+                    "thinking": ["思索", "思考", "沉思"],
+                }
+                for k, ws in words.items():
+                    if any(w in lead.group(1) for w in ws):
+                        emotion = k
+                        text = text[lead.end():]
+                        break
+        text = text.strip().strip('"“”')
+        if emotion == "normal":
+            # 粗略关键词
+            for k, ws in {"happy": ["哈", "嘿", "开心", "高兴"], "playful": ["哼", "唔", "呀", "呢"], "shy": ["咳", "脸红", "羞"]}.items():
+                if any(w in text for w in ws):
+                    emotion = k
+                    break
+        return text, emotion
+
+
+# ---------- 配置 ----------
+DEFAULT_CONFIG = {
+    "apiKey": "", "baseUrl": "https://api.deepseek.com", "model": "deepseek-chat",
+    "temperature": 0.85, "maxTokens": 360, "ttsEngine": "auto", "ttsRate": 1.0, "ttsVolume": 0.9,
+    "filter": "moon", "alwaysOnTop": True, "autoGreet": True, "hotkey": "Alt+Shift+X", "petName": "心月狐",
+}
+
+
+def load_config():
+    os.makedirs(USER_DIR, exist_ok=True)
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_FILE or os.path.join(USER_DIR, "config.json"), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        for k in DEFAULT_CONFIG:
+            if k in raw and raw[k] is not None:
+                cfg[k] = raw[k]
+    except Exception:
+        pass
+    if not cfg.get("apiKey"):
+        env = os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("XINYUE_DEEPSEEK_KEY") or ""
+        if env:
+            cfg["apiKey"] = env
+    return cfg
+
+
+def save_config(cfg):
+    clean = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    path = CONFIG_FILE or os.path.join(USER_DIR, "config.json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(clean, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception as e:
+        log("save_config failed:", e)
+
+
+def save_window_pos(x, y):
+    try:
+        os.makedirs(USER_DIR, exist_ok=True)
+        with open(WIN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"x": int(x), "y": int(y)}, f)
+    except Exception:
+        pass
+
+
+def load_window_pos():
+    try:
+        with open(WIN_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return int(d.get("x", 0)), int(d.get("y", 0))
+    except Exception:
+        return None
+
+
+# ---------- HTTP 小工具 ----------
+def http_get_json(url, timeout=2.0):
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def http_post_json(url, payload, timeout=30.0):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception as e:
+        return 0, str(e).encode("utf-8")
+
+
+def post_deepseek(cfg, text, history):
+    base = str(cfg.get("baseUrl") or "https://api.deepseek.com").rstrip("/")
+    url = base + "/chat/completions"
+    sys_prompt = cfg["_persona_prompt"] + (
+        "\n请在回答最后另起一行附上情绪标签 JSON（从 normal/happy/playful/shy/sad/sleepy/angry/cold/thinking 中选一个），格式：{\"emotion\":\"normal\"}"
+    )
+    msgs = [{"role": "system", "content": sys_prompt}]
+    for h in history[-8:]:
+        if h and h.get("text", "").strip():
+            msgs.append({"role": "user" if h.get("role") == "user" else "assistant", "content": h["text"][:1200]})
+    msgs.append({"role": "user", "content": text[:1500]})
+    body = {
+        "model": cfg.get("model") or "deepseek-chat",
+        "messages": msgs,
+        "temperature": float(cfg.get("temperature") or 0.85),
+        "max_tokens": min(900, max(80, int(cfg.get("maxTokens") or 360))),
+        "stream": False,
+    }
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + cfg["apiKey"], "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read().decode("utf-8")
+            j = json.loads(raw)
+            content = j["choices"][0]["message"]["content"]
+            return {"ok": True, "text": content}
+    except urllib.error.HTTPError as e:
+        try:
+            j = json.loads(e.read().decode("utf-8"))
+            msg = j.get("error", {}).get("message", "") or str(e.code)
+        except Exception:
+            msg = str(e.code)
+        friendly = {401: "API Key 无效或已过期，请在设置里检查。", 402: "DeepSeek 账户余额不足，请充值后再试。", 429: "请求太频繁了，稍等片刻再问吧。"}.get(e.code, "接口返回错误：" + msg)
+        return {"ok": False, "error": friendly, "status": e.code}
+    except Exception as e:
+        return {"ok": False, "error": "网络请求失败：" + str(e)}
+
+
+# ---------- 语音服务 ----------
+class Voice:
+    """管理 tts_server / stt_server 子进程，并封装调用。"""
+
+    def __init__(self):
+        self.tts_proc = None
+        self.stt_proc = None
+        self.python = self._find_python()
+
+    def _find_python(self):
+        for c in (os.environ.get("XINYUE_PYTHON"), r"C:\Python314\python.exe", "python"):
+            if c and (c == "python" or os.path.exists(c)):
+                return c
+        return "python"
+
+    def tts_alive(self):
+        h = http_get_json(f"http://127.0.0.1:{TTS_PORT}/health", 0.6)
+        return bool(h and h.get("ok"))
+
+    def stt_alive(self):
+        h = http_get_json(f"http://127.0.0.1:{STT_PORT}/health", 0.6)
+        return bool(h and h.get("ok"))
+
+    def start_tts(self):
+        if self.tts_alive():
+            return True
+        try:
+            env = dict(os.environ, XINYUE_TTS_PORT=str(TTS_PORT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            self.tts_proc = subprocess.Popen(
+                [self.python, "-X", "utf8", os.path.join(VOICE_DIR, "tts_server.py")],
+                cwd=VOICE_DIR, env=env, creationflags=0x08000000,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log("tts server started pid", self.tts_proc.pid)
+            return True
+        except Exception as e:
+            log("start_tts failed:", e)
+            return False
+
+    def start_stt(self):
+        if self.stt_alive():
+            return True
+        try:
+            env = dict(os.environ, XINYUE_STT_PORT=str(STT_PORT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            self.stt_proc = subprocess.Popen(
+                [self.python, "-X", "utf8", os.path.join(VOICE_DIR, "stt_server.py")],
+                cwd=VOICE_DIR, env=env, creationflags=0x08000000,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log("stt server started pid", self.stt_proc.pid)
+            return True
+        except Exception as e:
+            log("start_stt failed:", e)
+            return False
+
+    def tts(self, text, style="normal", timeout=45):
+        status, body = http_post_json(f"http://127.0.0.1:{TTS_PORT}/tts", {"text": text, "style": style}, timeout)
+        if status == 200 and len(body) > 500:
+            return body
+        return None
+
+    def stt(self, wav_bytes, timeout=120):
+        status, body = http_post_json(f"http://127.0.0.1:{STT_PORT}/transcribe",
+                                      {"wavBase64": base64.b64encode(wav_bytes).decode()}, timeout)
+        if status == 200:
+            try:
+                return json.loads(body.decode("utf-8"))
+            except Exception:
+                return {"ok": False, "error": "解析失败"}
+        return {"ok": False, "error": "听写服务返回 %s" % status}
+
+    def stop_all(self):
+        for p in (self.tts_proc, self.stt_proc):
+            try:
+                if p and p.poll() is None:
+                    p.terminate()
+            except Exception:
+                pass
+
+
+# ---------- 自定义绘制控件 ----------
+def star_path(cx, cy, R, r, points=4, rot=-math.pi / 2):
+    p = QPainterPath()
+    for i in range(points * 2):
+        ang = rot + i * math.pi / points
+        rad = R if i % 2 == 0 else r
+        x = cx + rad * math.cos(ang)
+        y = cy + rad * math.sin(ang)
+        if i == 0:
+            p.moveTo(x, y)
+        else:
+            p.lineTo(x, y)
+    p.closeSubpath()
+    return p
+
+
+class Sparkles(QtWidgets.QWidget):
+    """月晕 + 旋转月轮 + 碎星 + 狐火。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.t = 0.0
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(50)
+        random.seed(7)
+        self.sparks = [(random.random(), random.random(), random.random(), 3.0 + random.random() * 4.0, random.random() * math.tau) for _ in range(26)]
+        self.mood = "normal"
+        self.speaking = 0.0
+        self.listening = 0.0
+
+    def _tick(self):
+        self.t += 0.05
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        W, H = self.width(), self.height()
+        tt = self.t
+        # 月晕
+        halo = QRadialGradient(W * 0.5, H * 0.44, W * 0.55)
+        halo.setColorAt(0.0, QColor(255, 236, 200, 46))
+        halo.setColorAt(0.32, QColor(226, 183, 106, 24))
+        halo.setColorAt(0.6, QColor(140, 60, 120, 14))
+        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setBrush(QBrush(halo)); p.setPen(Qt.NoPen)
+        p.drawEllipse(QPoint(W // 2, int(H * 0.44)), W * 0.62, H * 0.56)
+        # 月轮（旋转虚线环）
+        cx, cy = W / 2.0, H * 0.455
+        R = W * 0.42
+        pen = QPen(QColor(226, 183, 106, 70)); pen.setWidthF(1.2); pen.setStyle(Qt.DashLine)
+        p.setPen(pen); p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPoint(int(cx), int(cy)), int(R), int(R))
+        pen2 = QPen(QColor(226, 183, 106, 48)); pen2.setWidthF(1.0)
+        p.setPen(pen2)
+        p.drawEllipse(QPoint(int(cx), int(cy)), int(R * 1.14), int(R * 1.14))
+        # 旋转月纹：4 颗星沿轨道
+        for k in range(4):
+            ang = tt * 0.35 + k * math.pi / 2
+            sx = cx + R * 0.86 * math.cos(ang)
+            sy = cy + R * 0.86 * math.sin(ang)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(244, 220, 166, 120))
+            p.drawPath(star_path(sx, sy, 4.5, 1.3, 4, ang))
+        # 碎星
+        for (fx, fy, ph, sp, d) in self.sparks:
+            tw = 0.5 + 0.5 * math.sin(tt * (0.8 + sp * 0.25) + d)
+            if tw < 0.15:
+                continue
+            sx, sy = fx * W, fy * H * 0.86
+            a = int(220 * tw)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(244, 222, 170, a))
+            size = 2.2 + sp * 0.55 * tw
+            p.drawPath(star_path(sx, sy, size, size * 0.30, 4, tt * 0.4 + d))
+        # 狐火
+        for k, (fx, fy, col) in enumerate([(0.17, 0.50, (255, 236, 205)), (0.85, 0.36, (244, 214, 160)), (0.24, 0.24, (255, 228, 190))]):
+            fx2 = fx * W + math.sin(tt * 0.9 + k * 2.1) * 7
+            fy2 = fy * H + math.cos(tt * 0.7 + k * 1.3) * 10
+            rad = 7 + 2.5 * math.sin(tt * 1.4 + k)
+            grad = QRadialGradient(fx2, fy2, rad * 3.2)
+            grad.setColorAt(0.0, QColor(col[0], col[1], col[2], 190))
+            grad.setColorAt(0.35, QColor(226, 150, 90, 88))
+            grad.setColorAt(1.0, QColor(226, 150, 90, 0))
+            p.setPen(Qt.NoPen); p.setBrush(QBrush(grad))
+            p.drawEllipse(QPoint(int(fx2), int(fy2)), int(rad * 3.2), int(rad * 3.2))
+        if self.speaking > 0.01:
+            for k in range(2):
+                rr = R * (1.0 + 0.12 * k) + 10 * (1 + math.sin(tt * 5 + k))
+                pen = QPen(QColor(244, 220, 166, int(90 * self.speaking))); pen.setWidthF(2.0)
+                p.setPen(pen); p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPoint(int(cx), int(cy)), int(rr * 1.02), int(rr * 1.02))
+        p.end()
+
+
+class PetArt(QtWidgets.QWidget):
+    """立绘绘制：动画由状态驱动。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.pix = QPixmap(os.path.join(ASSETS, "xinyuehu-full.png"))
+        self.t = 0.0
+        self.state = "idle"
+        self.mood = "normal"
+        self.filter = "moon"
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(33)
+
+    def _tick(self):
+        self.t += 0.033
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        W, H = self.width(), self.height()
+        if self.pix.isNull():
+            p.end(); return
+        t = self.t
+        st = self.state
+        mood = self.mood
+        # ---- 变换参数 ----
+        scale = 1.0
+        dx = dy = 0.0
+        rot = 0.0
+        if st == "idle":
+            dy = -4.0 * (0.5 + 0.5 * math.sin(t * 2 * math.pi / 4.2))
+            scale = 1.0 + 0.002 * math.sin(t * 2 * math.pi / 4.2)
+        elif st == "dragging":
+            scale = 1.04; rot = 0.02 * math.sin(t * 3)
+        elif st == "listening":
+            scale = 1.0 + 0.012 * (0.5 + 0.5 * math.sin(t * 4.0))
+        elif st == "listening":
+            scale = 1.012; dx = 1.0 * math.sin(t * 6)
+        elif st == "speaking":
+            dy = -3.0 - 2.0 * math.sin(t * 17.5)
+            scale = 1.006 + 0.005 * math.sin(t * 17.5)
+        elif st == "thinking":
+            rot = 0.018 + 0.006 * math.sin(t * 2.4)
+        if mood == "happy" and st == "idle":
+            dy = -7.0 * (0.5 + 0.5 * math.sin(t * 7.0))
+        elif mood == "playful" and st == "idle":
+            rot = 0.028 * math.sin(t * 4.4)
+        elif mood == "shy" and st == "idle":
+            rot = 0.018 * math.sin(t * 3.4); dy = -1.5 * (0.5 + 0.5 * math.sin(t * 3.4))
+        elif mood == "sad" and st == "idle":
+            dy = 3.0 + 1.5 * math.sin(t * 2.2); scale = 0.99
+        elif mood == "sleepy" and st == "idle":
+            dy = 1.5 + 1.5 * math.sin(t * 1.0); scale = 1.0 + 0.004 * math.sin(t * 1.0)
+        elif mood == "angry" and st == "idle":
+            dx = 4.0 * math.sin(t * 30) * max(0.0, math.cos(t * 2.6))
+        elif mood == "cold" and st == "idle":
+            dy = -1.0 * (0.5 + 0.5 * math.sin(t * 2.0)); scale = 0.995
+        elif mood == "thinking" and st == "idle":
+            rot = 0.014 * math.sin(t * 2.4)
+
+        # ---- 目标矩形 ----
+        pw, ph = self.pix.width(), self.pix.height()
+        # 立绘：底部锚定，顶部留出气泡空间；宽不超过窗口八成
+        max_w = W * 0.80
+        max_h = H - 150
+        sc = min(max_w / pw, max_h / ph)
+        target_w = pw * sc
+        target_h = ph * sc
+        ax = W / 2.0
+        ay = H - 42  # 底部锚点
+        # ---- 阴影椭圆 ----
+        sh = QRadialGradient(ax, ay, target_w * 0.36)
+        sh.setColorAt(0.0, QColor(0, 0, 0, 170)); sh.setColorAt(0.55, QColor(0, 0, 0, 60)); sh.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.NoPen); p.setBrush(QBrush(sh))
+        p.drawEllipse(QPoint(int(ax), int(ay + 4)), int(target_w * 0.36), 14)
+
+        p.save()
+        p.translate(ax + dx, ay + dy)
+        p.rotate(math.degrees(rot))
+        p.scale(scale, scale)
+        # 光晕
+        glow = QRadialGradient(0, -target_h * 0.5, target_w * 0.6)
+        glow.setColorAt(0.0, QColor(255, 228, 180, int(34 + 16 * math.sin(t * 1.3))))
+        glow.setColorAt(1.0, QColor(255, 228, 180, 0))
+        p.setPen(Qt.NoPen); p.setBrush(QBrush(glow))
+        p.drawEllipse(QPoint(0, int(-target_h * 0.5)), int(target_w * 0.6), int(target_h * 0.55))
+        # 立绘
+        p.drawPixmap(QPointF(-target_w / 2.0, -target_h), self.pix.scaled(int(target_w), int(target_h), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        p.restore()
+
+        # ---- 滤镜叠层 ----
+        if self.filter in ("crimson", "gold", "night") and not self.pix.isNull():
+            # 用原图副本 + 半透明染色
+            tint = {"crimson": QColor(190, 40, 50, 38), "gold": QColor(226, 183, 106, 34), "night": QColor(30, 30, 80, 70)}[self.filter]
+            pm = self.pix.scaled(int(target_w), int(target_h), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            tinted = QPixmap(pm.size()); tinted.fill(Qt.transparent)
+            tp = QPainter(tinted); tp.setCompositionMode(QPainter.CompositionMode_Source); tp.drawPixmap(0, 0, pm); tp.setCompositionMode(QPainter.CompositionMode_SourceAtop); tp.fillRect(tinted.rect(), tint); tp.end()
+            p.save()
+            p.translate(ax + dx, ay + dy); p.rotate(math.degrees(rot)); p.scale(scale, scale)
+            p.drawPixmap(QPointF(-target_w / 2.0, -target_h), tinted)
+            p.restore()
+
+        # ---- 月亮徽标（悬浮在立绘左上方外缘）----
+        gx, gy = ax - target_w * 0.46, ay - target_h * 0.90 + 4 * math.sin(t * 1.1)
+        p.save()
+        p.translate(gx, gy); p.rotate(-6 + 6 * math.sin(t * 0.8))
+        p.setPen(QPen(QColor(226, 183, 106), 1.6)); p.setBrush(QColor(20, 8, 12, 225))
+        p.drawEllipse(QPoint(0, 0), 17, 17)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(214, 170, 96))
+        moon = QPainterPath(); moon.addEllipse(QPoint(-2, 0), 10, 10); moon.addEllipse(QPoint(4, -3), 10, 10)
+        p.drawPath(moon.simplified())
+        p.restore()
+
+        # ---- 情绪符号 ----
+        if st == "speaking" or (mood == "happy" and st == "idle"):
+            # 音符/笑
+            pass
+        if mood == "sleepy" and st == "idle":
+            for k in range(3):
+                ph = (t * 0.35 + k * 0.33) % 1.0
+                sz = 14 + 8 * ph
+                f = QFont("Segoe UI", int(sz), QFont.Bold)
+                p.setFont(f)
+                p.setPen(QColor(244, 220, 166, int(210 * (1 - ph))))
+                p.drawText(int(ax + target_w * 0.34 + 18 * ph), int(ay - target_h * 0.80 - 34 * ph), "z")
+        if mood == "shy" and st == "idle":
+            # 腮红心
+            for (ox, oy, s) in [(target_w * 0.16, -target_h * 0.52, 8), (target_w * 0.25, -target_h * 0.44, 5)]:
+                p.setPen(Qt.NoPen); p.setBrush(QColor(255, 130, 140, 190))
+                p.drawEllipse(QPoint(int(ax + ox), int(ay + oy)), s, s * 0.8)
+        if mood == "angry" and st == "idle":
+            p.setPen(QPen(QColor(255, 110, 90, 220), 3)); p.setBrush(Qt.NoBrush)
+            bx, by = ax + target_w * 0.30, ay - target_h * 0.80
+            p.drawLine(bx, by, bx + 10, by - 4); p.drawLine(bx + 10, by, bx, by - 4)
+        if mood == "thinking" and st == "idle":
+            for k in range(3):
+                a = 120 + 80 * math.sin(t * 2.2 + k * 0.9)
+                p.setPen(Qt.NoPen); p.setBrush(QColor(200, 190, 230, int(a)))
+                p.drawEllipse(QPoint(int(ax + target_w * 0.33 + k * 9), int(ay - target_h * 0.82 - k * 3)), 3, 3)
+        if st == "listening":
+            # 声波
+            for k in range(5):
+                a = 0.5 + 0.5 * math.sin(t * 9 + k * 1.2)
+                hh = 8 + 20 * a
+                p.setPen(Qt.NoPen); p.setBrush(QColor(255, 120, 130, int(150 + 90 * a)))
+                bx = ax - target_w * 0.30 + k * 9
+                p.drawRoundedRect(QRect(int(bx), int(ay - target_h * 0.86 - hh / 2), 4, int(hh)), 2, 2)
+        p.end()
+
+
+# ---------- 主窗口 ----------
+class PetWindow(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_config()
+        self.persona = Persona()
+        self.cfg["_persona_prompt"] = self.persona.prompt
+        self.voice = Voice()
+        self.history = []          # 发给模型
+        self.transcript = []       # 对话面板
+        self.mood = "normal"
+        self.state = "idle"
+        self.busy = False
+        self.last_reply = ""
+        self.last_emotion = "normal"
+        self.drag_origin = None
+        self.press_pos = None
+        self.dragging = False
+        self.moved = False
+        self.hovered = False
+        self.chat_open = False
+        self.settings_open = False
+        self.recording = False
+        self.rec_source = None
+        self.rec_buffer = None
+        self.rec_silence = 0.0
+        self.rec_started = 0.0
+        self.rec_timer = QTimer(self); self.rec_timer.timeout.connect(self._rec_tick); self.rec_timer.setInterval(120)
+        self.mic_level = 0.0
+        self.recent_bubble_text = ""
+        self._pend_drag_local = None
+
+        # 窗口属性
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setWindowTitle("心月狐 · 桌宠")
+        self.setMouseTracking(True)
+        self.resize(520, 740)
+        self._place_window()
+
+        # 子控件
+        self.sparkles = Sparkles(self); self.sparkles.resize(self.size()); self.sparkles.show()
+        self.art = PetArt(self); self.art.resize(self.size()); self.art.show()
+        self.art.filter = self.cfg.get("filter", "moon")
+        self.sparkles.mood = self.mood
+
+        # 音频
+        self.music_out = QtMultimedia.QAudioOutput(self)
+        self.music_out.setVolume(float(self.cfg.get("ttsVolume", 0.9)))
+        self.player = QtMultimedia.QMediaPlayer(self)
+        self.player.setAudioOutput(self.music_out)
+        self.player.playbackStateChanged.connect(self._on_play_state)
+        self.player.errorOccurred.connect(self._on_play_error)
+        self.tmp_audio = os.path.join(tempfile.gettempdir(), "xinyue_tts_%s.mp3" % os.getpid())
+
+        # 托盘
+        self.tray = None
+        self._build_tray()
+
+        # 定时器
+        self.greet_timer = QTimer(self); self.greet_timer.setSingleShot(True)
+        self.greet_timer.timeout.connect(self._greet)
+        self.bubble_timer = QTimer(self); self.bubble_timer.setSingleShot(True)
+        self.bubble_timer.timeout.connect(self._hide_bubble)
+
+        # 启动语音服务（异步）
+        QTimer.singleShot(300, self._boot_voice)
+
+        if self.cfg.get("autoGreet", True):
+            self.greet_timer.start(1200)
+
+        log("PetWindow created", self.geometry())
+
+    # ---------- 窗口位置 ----------
+    def _place_window(self):
+        saved = load_window_pos()
+        scr = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        if saved:
+            x = min(max(saved[0], scr.left() - 200), scr.right() - 160)
+            y = min(max(saved[1], scr.top() - 100), scr.bottom() - 160)
+        else:
+            # 默认靠屏幕左侧，避开右侧可能被其他窗口遮挡的区域
+            x = scr.left() + 40
+            y = scr.bottom() - self.height() - 10
+        self.move(x, y)
+        self._pending_pos = (x, y)
+
+    def _boot_voice(self):
+        self.voice.start_tts()
+        self.voice.start_stt()
+        log("voice servers:", "tts_alive", self.voice.tts_alive(), "stt_alive", self.voice.stt_alive())
+        # STT 模型加载较重，轮询直到就绪
+        self._stt_polls = 0
+        self._stt_timer = QTimer(self)
+        self._stt_timer.timeout.connect(self._poll_stt)
+        self._stt_timer.start(1500)
+
+    def _poll_stt(self):
+        self._stt_polls += 1
+        alive = self.voice.stt_alive()
+        if alive or self._stt_polls > 40:
+            self._stt_timer.stop()
+            log("stt ready" if alive else "stt not ready after polling", "polls", self._stt_polls)
+
+    # ---------- 托盘 ----------
+    def _make_icon(self):
+        pm = QPixmap(os.path.join(ASSETS, "icon.png"))
+        return QIcon(pm)
+
+    def _build_tray(self):
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            log("no system tray available")
+            return
+        self.tray = QtWidgets.QSystemTrayIcon(self._make_icon(), self)
+        self.tray.setToolTip("心月狐 · 桌宠")
+        menu = QtWidgets.QMenu()
+        a_show = QAction("召唤心月狐", self); a_show.triggered.connect(self._show_pet); menu.addAction(a_show)
+        a_hide = QAction("隐藏到托盘", self); a_hide.triggered.connect(self._hide_to_tray); menu.addAction(a_hide)
+        menu.addSeparator()
+        self.a_top = QAction("置顶显示", self); self.a_top.setCheckable(True); self.a_top.setChecked(self.cfg.get("alwaysOnTop", True))
+        self.a_top.triggered.connect(self._toggle_top); menu.addAction(self.a_top)
+        self.a_mute = QAction("安静模式（关闭语音）", self); self.a_mute.setCheckable(True); self.a_mute.setChecked(self.cfg.get("ttsEngine") == "off")
+        self.a_mute.triggered.connect(self._toggle_mute_menu); menu.addAction(self.a_mute)
+        menu.addSeparator()
+        a_set = QAction("设置…", self); a_set.triggered.connect(self.open_settings); menu.addAction(a_set)
+        menu.addSeparator()
+        a_quit = QAction("退出", self); a_quit.triggered.connect(self._quit); menu.addAction(a_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _hide_to_tray(self):
+        self._want_visible = False
+        self.hide()
+
+    def _tray_activated(self, reason):
+        if reason == QtWidgets.QSystemTrayIcon.Trigger:
+            if self.isVisible():
+                self._hide_to_tray()
+            else:
+                self._show_pet()
+        elif reason == QtWidgets.QSystemTrayIcon.DoubleClick:
+            self._show_pet()
+
+    def _show_pet(self):
+        self._want_visible = True
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if self.geometry().x() + 50 < 0 or self.geometry().y() + 50 < 0:
+            scr = QtWidgets.QApplication.primaryScreen().availableGeometry()
+            self.move(scr.right() - self.width() - 20, scr.bottom() - self.height() - 10)
+
+    def _toggle_top(self, checked):
+        self.cfg["alwaysOnTop"] = bool(checked); save_config(self.cfg)
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(checked))
+        self.show()
+
+    def _toggle_mute_menu(self, checked):
+        self.cfg["ttsEngine"] = "off" if checked else "auto"
+        save_config(self.cfg)
+        if checked:
+            self.stop_audio()
+
+    def _quit(self, reason="?"):
+        import traceback
+        try:
+            log("QUIT reason=%s stack=%s" % (reason, " | ".join(x.strip() for x in traceback.format_stack()[-4:-1])))
+        except Exception:
+            pass
+        self._quitting = True
+        log("quit requested")
+        save_config(self.cfg)
+        self.voice.stop_all()
+        QtWidgets.QApplication.quit()
+
+    # ---------- 气泡 ----------
+    def _show_bubble(self, text, hold=True, ms=None):
+        self.recent_bubble_text = text or ""
+        self.bubble_timer.stop()
+        if hold:
+            if ms is None:
+                ms = max(4500, min(16000, 2600 + len(text or "") * 95))
+            self.bubble_timer.start(ms)
+        self.update()
+
+    def _hide_bubble(self):
+        self.recent_bubble_text = ""
+        self.update()
+
+    # ---------- 状态 ----------
+    def set_state(self, st):
+        self.state = st
+        self.art.state = st
+        self.sparkles.speaking = 1.0 if st == "speaking" else 0.0
+        self.update()
+
+    def set_mood(self, mood):
+        if mood not in self.persona.emotions:
+            mood = "normal"
+        self.mood = mood
+        self.art.mood = mood
+        self.sparkles.mood = mood
+        self.update()
+
+    def _greet(self):
+        if self.isVisible() and not self.busy:
+            g = random.choice(self.persona.greetings or ["旅人，你来了。"])
+            self._show_bubble(g)
+
+    # ---------- 鼠标：移窗 / 双击对话 / 右键菜单 ----------
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            if e.position().y() < 110 and self.recent_bubble_text:
+                return  # 点气泡区域不触发拖拽
+            self.drag_origin = self.geometry().topLeft()
+            self.press_pos = e.globalPosition().toPoint()
+            self.dragging = True
+            self.moved = False
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self.dragging and self.drag_origin is not None:
+            d = e.globalPosition().toPoint() - self.press_pos
+            if not self.moved and (abs(d.x()) > 4 or abs(d.y()) > 4):
+                self.moved = True
+                self.set_state("dragging")
+            if self.moved:
+                self.move(self.drag_origin + d)
+                e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.dragging:
+            self.dragging = False
+            if self.moved:
+                self.set_state("idle")
+                save_window_pos(self.x(), self.y())
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.open_chat()
+            e.accept()
+
+    def contextMenuEvent(self, e):
+        menu = QtWidgets.QMenu(self)
+        a_chat = menu.addAction("💬 对话")
+        a_chat.triggered.connect(self.open_chat)
+        a_set = menu.addAction("⚙ 设置")
+        a_set.triggered.connect(self.open_settings)
+        a_mute = menu.addAction("🔊 语音" if self.cfg.get("ttsEngine") != "off" else "🔇 语音（已静音）")
+        a_mute.triggered.connect(self._toggle_voice)
+        a_hide = menu.addAction("▫ 隐藏到托盘")
+        a_hide.triggered.connect(self.hide)
+        menu.addSeparator()
+        a_quit = menu.addAction("退出")
+        a_quit.triggered.connect(self._quit)
+        menu.exec(e.globalPos())
+
+    def enterEvent(self, e):
+        self.hovered = True; self.update()
+    def leaveEvent(self, e):
+        self.hovered = False; self.update()
+
+    def _toggle_voice(self):
+        self.cfg["ttsEngine"] = "auto" if self.cfg.get("ttsEngine") == "off" else "off"
+        save_config(self.cfg)
+        if self.cfg["ttsEngine"] == "off":
+            self.stop_audio()
+            self._show_bubble("……好吧，我不出声。")
+        else:
+            self._show_bubble("那便让你听听我的声音。")
+        if self.tray and hasattr(self, "a_mute"):
+            self.a_mute.setChecked(self.cfg["ttsEngine"] == "off")
+
+    # ---------- 对话 ----------
+    def open_chat(self):
+        if self.chat_open:
+            return
+        self.chat_open = True
+        self.chat_dialog = ChatDialog(self)
+        self.chat_dialog.show()
+        self.chat_dialog.raise_()
+
+    def on_chat_closed(self):
+        self.chat_open = False
+
+    def user_says(self, text, source="text"):
+        text = (text or "").strip()
+        if not text or self.busy:
+            return
+        self.add_transcript("user", text)
+        self._show_bubble(text, hold=False)
+        self.ask_pet(text, source)
+
+    def add_transcript(self, who, text):
+        self.transcript.append({"who": who, "text": text})
+        self.transcript = self.transcript[-60:]
+        if self.chat_open and getattr(self, "chat_dialog", None):
+            self.chat_dialog.refresh()
+
+    def _push_history(self, role, text):
+        self.history.append({"role": role, "text": text})
+        while len(self.history) > 12 or sum(len(h["text"]) for h in self.history) > 5000:
+            if not self.history:
+                break
+            self.history.pop(0)
+
+    def ask_pet(self, text, source="text"):
+        if self.busy:
+            return
+        log("ask_pet", text)
+        self.busy = True
+        self.set_state("thinking"); self.set_mood("thinking")
+        self._show_bubble("让我想想……", hold=False)
+        self.stop_audio()
+
+        local = self.persona.local_answer(text)
+        prev_history = list(self.history)
+        log("ask_pet local:", (local or {}).get("text", "")[:30], "hasKey:", bool(self.cfg.get("apiKey")))
+
+        def deliver(res):
+            # 用 QTimer 保证在 GUI 线程执行（避免跨线程 singleShot 丢失）
+            QTimer.singleShot(0, self, lambda: self._finish_ask(text, res))
+
+        def worker():
+            res = None
+            try:
+                if local and local.get("text"):
+                    res = {"ok": True, "text": local["text"], "emotion": local.get("emotion", "normal"), "local": True}
+                elif not self.cfg.get("apiKey"):
+                    res = {"ok": False, "needsKey": True, "error": "还没有配置 DeepSeek API Key。点右上角齿轮填上，我就能认真答你了。"}
+                else:
+                    r = post_deepseek(self.cfg, text, prev_history)
+                    if r.get("ok"):
+                        txt, emo = self.persona.parse_reply(r["text"])
+                        res = {"ok": True, "text": txt, "emotion": emo}
+                    else:
+                        res = {"ok": False, "error": r.get("error", "请求失败")}
+            except Exception as e:
+                res = {"ok": False, "error": "处理失败：" + str(e)}
+            log("worker done, delivering", str(res)[:60])
+            deliver(res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_ask(self, text, res):
+        if not self.busy:
+            log("finish_ask but not busy (stale?)", text)
+        self.busy = False
+        if not res:
+            self.set_state("idle"); self.set_mood("normal"); return
+        if not res.get("ok"):
+            msg = res.get("error") or "心月狐走神了，再问一次吧。"
+            self.set_state("idle"); self.set_mood("sad")
+            self._show_bubble(msg)
+            self.add_transcript("sys", msg)
+            # 不主动弹设置，只在气泡与对话里提示（避免打断体验）
+            return
+        reply = res["text"]
+        emo = res.get("emotion", "normal")
+        self.last_reply = reply; self.last_emotion = emo
+        self._push_history("user", text); self._push_history("assistant", reply)
+        self.add_transcript("bot", reply)
+        self.set_state("idle"); self.set_mood(emo)
+        self._show_bubble(reply, hold=False)
+        self.save_history()
+        if self.cfg.get("ttsEngine") != "off":
+            self.speak_reply(reply, emo)
+
+    def save_history(self):
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump({"history": self.history[-20:], "transcript": self.transcript[-40:]}, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    # ---------- 语音回复 ----------
+    def stop_audio(self):
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        if self.state == "speaking":
+            self.set_state("thinking" if self.busy else "idle")
+
+    def speak_reply(self, text, emotion):
+        if self.cfg.get("ttsEngine") == "off":
+            return
+        clean = re.sub(r"https?://\S+", "", text or "")[:420]
+        if not clean.strip():
+            return
+        if not self.voice.tts_alive():
+            self.voice.start_tts()
+            QTimer.singleShot(1500, lambda: self._speak_audio(clean, emotion))
+            return
+        self._speak_audio(clean, emotion)
+
+    def _speak_audio(self, clean, emotion):
+        def worker():
+            try:
+                data = self.voice.tts(clean, emotion or "normal")
+            except Exception as e:
+                log("tts work err", e); data = None
+            QTimer.singleShot(0, self, lambda: self._play_bytes(data))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _play_bytes(self, data):
+        if not data:
+            return
+        try:
+            with open(self.tmp_audio, "wb") as f:
+                f.write(data)
+            self.music_out.setVolume(float(self.cfg.get("ttsVolume", 0.9)))
+            self.player.setSource(QUrl.fromLocalFile(self.tmp_audio))
+            self.player.play()
+            log("playing tts", len(data), "bytes")
+        except Exception as e:
+            log("play failed", e)
+
+    def _on_play_state(self, st):
+        if st == QtMultimedia.QMediaPlayer.PlayingState:
+            self.set_state("speaking")
+        elif st in (QtMultimedia.QMediaPlayer.StoppedState, QtMultimedia.QMediaPlayer.PausedState):
+            if self.state == "speaking":
+                self.set_state("thinking" if self.busy else "idle")
+        self.update()
+
+    def _on_play_error(self, e, msg):
+        log("player error", e, msg)
+        if self.state == "speaking":
+            self.set_state("idle")
+
+    # ---------- 语音输入（录音 → STT → 对话） ----------
+    def toggle_mic(self):
+        if self.recording:
+            self._stop_recording(True)
+        else:
+            self._start_recording()
+
+    def _start_recording(self):
+        if self.recording:
+            return
+        self.stop_audio()
+        self.set_state("listening")
+        dev = QtMultimedia.QMediaDevices.defaultAudioInput()
+        if dev.isNull():
+            self._show_bubble("没有检测到麦克风设备呢。")
+            self.set_state("idle"); return
+        fmt = QtMultimedia.QAudioFormat()
+        fmt.setSampleRate(16000); fmt.setChannelCount(1); fmt.setSampleFormat(QtMultimedia.QAudioFormat.Int16)
+        if not dev.isFormatSupported(fmt):
+            fmt = dev.preferredFormat()
+        self.rec_rate = fmt.sampleRate()
+        self.rec_source = QtMultimedia.QAudioSource(dev, fmt, self)
+        self.rec_buffer = QtCore.QBuffer(self)
+        self.rec_buffer.open(QIODevice.WriteOnly)
+        self.rec_source.start(self.rec_buffer)
+        self.recording = True
+        self.rec_silence = 0.0
+        self.rec_started = time.time()
+        self.rec_timer.start()
+        log("recording started", dev.description(), fmt.sampleRate(), fmt.channelCount())
+
+    def _rec_tick(self):
+        if not self.recording:
+            return
+        el = time.time() - self.rec_started
+        size = self.rec_buffer.size()
+        # 最近 0.3s 电平判断静音
+        if size > 6400:
+            data = bytes(self.rec_buffer.data())
+            recent = data[-9600:]
+            try:
+                import array
+                arr = array.array("h"); arr.frombytes(recent[:len(recent) // 2 * 2])
+                rms = math.sqrt(sum(v * v for v in arr) / max(1, len(arr)))
+                self.mic_level = rms
+            except Exception:
+                rms = 0
+            if el > 0.9 and rms < 60:
+                self.rec_silence += 0.12
+            else:
+                self.rec_silence = 0.0
+            if self.rec_silence > 1.4:
+                self._stop_recording(True)
+                return
+        if el > 15.0:
+            self._stop_recording(True)
+
+    def _stop_recording(self, send=True):
+        if not self.recording:
+            return
+        self.recording = False
+        self.rec_timer.stop()
+        try:
+            self.rec_source.stop()
+        except Exception:
+            pass
+        raw = bytes(self.rec_buffer.data()) if self.rec_buffer else b""
+        try:
+            self.rec_buffer.close()
+        except Exception:
+            pass
+        self.set_state("idle")
+        if not send or len(raw) < 1600:
+            self._show_bubble("没有录到声音呢，再靠近些麦克风试试。")
+            return
+        wav = self._make_wav(raw)
+        self.set_state("thinking")
+        self._show_bubble("正在转写……", hold=False)
+        self._transcribe_wav(wav, attempt=0)
+
+    def _transcribe_wav(self, wav, attempt):
+        if not self.voice.stt_alive():
+            if attempt < 30:
+                # 等模型加载（最多约 45 秒）
+                QTimer.singleShot(1500, self, lambda: self._transcribe_wav(wav, attempt + 1))
+                return
+            self._finish_recording({"ok": False, "error": "听写引擎尚未就绪，请稍候再试"})
+            return
+
+        def worker():
+            try:
+                res = self.voice.stt(wav)
+            except Exception as e:
+                res = {"ok": False, "error": str(e)}
+            QTimer.singleShot(0, self, lambda: self._finish_recording(res))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _make_wav(self, raw):
+        b = io.BytesIO()
+        w = wave.open(b, "wb")
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(self.rec_rate or 16000)
+        w.writeframes(raw)
+        w.close()
+        return b.getvalue()
+
+    def _finish_recording(self, res):
+        self.set_state("idle")
+        if not res or not res.get("ok"):
+            msg = "没听清：" + ((res or {}).get("error") or "转写失败")
+            self.set_mood("sad"); self._show_bubble(msg); self.add_transcript("sys", msg); return
+        text = (res.get("text") or "").strip()
+        if not text:
+            self._show_bubble("我没听清……旅人再说一次？"); return
+        if self.chat_open and getattr(self, "chat_dialog", None):
+            self.chat_dialog.input.setText(text)
+        self.user_says(text, source="voice")
+
+    # ---------- 设置 ----------
+    def open_settings(self):
+        if getattr(self, "settings_dialog", None) is not None:
+            try:
+                self.settings_dialog.raise_(); self.settings_dialog.activateWindow(); return
+            except Exception:
+                pass
+        self.settings_dialog = SettingsDialog(self)
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+
+    def apply_settings(self, patch):
+        for k, v in patch.items():
+            if v is not None:
+                self.cfg[k] = v
+        self.cfg["_persona_prompt"] = self.persona.prompt
+        save_config({k: v for k, v in self.cfg.items() if not k.startswith("_")})
+        self.art.filter = self.cfg.get("filter") or "moon"
+        self.music_out.setVolume(float(self.cfg.get("ttsVolume", 0.9)))
+
+    def test_voice(self):
+        if not self.voice.tts_alive():
+            self.voice.start_tts()
+        self.speak_reply("旅人，愿今夜月色如常，你也安好。", "normal")
+
+    # ---------- 绘制 ----------
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        W, H = self.width(), self.height()
+        # 状态胶囊
+        self._paint_status(p, W, H)
+        # 气泡
+        if self.recent_bubble_text:
+            self._paint_bubble(p, W, H, self.recent_bubble_text)
+        # 工具栏（悬停）
+        if self.hovered or self.recording:
+            self._paint_toolbar(p, W, H)
+        # 录音指示
+        if self.recording:
+            self._paint_mic(p, W, H)
+        p.end()
+
+    def _paint_status(self, p, W, H):
+        labels = {"idle": "心月狐", "thinking": "思索中…", "speaking": "说话中…", "listening": "聆听中…", "dragging": "嗯？"}
+        mood_l = {"happy": "心月狐 · 愉悦", "playful": "心月狐 · 狡黠", "shy": "心月狐 · 赧然", "sad": "心月狐 · 低落", "sleepy": "心月狐 · 倦意", "angry": "心月狐 · 不悦", "cold": "心月狐 · 清冷", "thinking": "心月狐 · 沉思"}
+        text = labels.get(self.state, "心月狐")
+        if self.state == "idle" and self.mood in mood_l:
+            text = mood_l[self.mood]
+        f = QFont("Microsoft YaHei UI", 8); p.setFont(f)
+        fm = QFontMetrics(f)
+        tw = fm.horizontalAdvance(text)
+        rect = QRect(int(W / 2 - tw / 2 - 22), H - 34, tw + 40, 24)
+        p.setPen(QPen(QColor(226, 183, 106, 90), 1)); p.setBrush(QColor(14, 10, 16, 190))
+        p.drawRoundedRect(rect, 12, 12)
+        dot = {"listening": QColor(255, 90, 106), "thinking": QColor(141, 107, 216), "speaking": QColor(244, 220, 166)}.get(self.state, QColor(226, 183, 106))
+        p.setPen(Qt.NoPen); p.setBrush(dot)
+        p.drawEllipse(QPoint(rect.left() + 12, rect.center().y()), 3, 3)
+        p.setPen(QColor(244, 220, 166))
+        p.drawText(rect.adjusted(22, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+
+    def _paint_bubble(self, p, W, H, text):
+        f = QFont("Microsoft YaHei UI", 10); p.setFont(f)
+        fm = QFontMetrics(f)
+        maxw = min(360, W - 44)
+        # 中文按字符换行
+        lines = []
+        cur = ""
+        for ch in text.replace("\r", ""):
+            if ch == "\n":
+                lines.append(cur); cur = ""; continue
+            if fm.horizontalAdvance(cur + ch) > maxw - 36:
+                lines.append(cur); cur = ch
+            else:
+                cur += ch
+        if cur:
+            lines.append(cur)
+        lines = lines[:7]
+        lh = fm.lineSpacing() + 2
+        bh = 16 + lh * len(lines) + 8
+        bx = (W - (maxw + 20)) / 2.0
+        by = 14
+        rect = QRect(int(bx), by, int(maxw + 20), bh)
+        p.setPen(QPen(QColor(226, 183, 106, 150), 1.2)); p.setBrush(QColor(16, 11, 18, 225))
+        p.drawRoundedRect(rect, 16, 16)
+        # 下方箭头
+        arr = QPainterPath()
+        ax = W / 2.0; ay = by + bh
+        arr.moveTo(ax - 7, ay - 1); arr.lineTo(ax, ay + 7); arr.lineTo(ax + 7, ay - 1); arr.closeSubpath()
+        p.setBrush(QColor(16, 11, 18, 225)); p.setPen(QPen(QColor(226, 183, 106, 150), 1.0))
+        p.drawPath(arr)
+        # 顶部星
+        p.setPen(Qt.NoPen); p.setBrush(QColor(226, 183, 106))
+        p.drawPath(star_path(ax, by - 5, 6, 1.6, 4, 0))
+        p.setPen(QColor(243, 237, 226))
+        y = rect.top() + 10
+        for ln in lines:
+            p.drawText(QRect(rect.left() + 16, y, rect.width() - 32, lh), Qt.AlignLeft | Qt.AlignVCenter, ln)
+            y += lh
+        self._bubble_rect = rect
+
+    def _paint_toolbar(self, p, W, H):
+        btns = self._toolbar_buttons(W, H)
+        self._btn_rects = btns
+        for (key, label, x, y, w, h) in btns:
+            p.setPen(QPen(QColor(226, 183, 106, 120), 1.2)); p.setBrush(QColor(18, 12, 20, 215))
+            p.drawEllipse(QPoint(int(x + w / 2), int(y + h / 2)), int(w / 2), int(h / 2))
+            p.setPen(QColor(244, 220, 166))
+            f = QFont("Segoe UI Emoji", 11); p.setFont(f)
+            p.drawText(QRect(int(x), int(y), int(w), int(h)), Qt.AlignCenter, label)
+
+    def _toolbar_buttons(self, W, H):
+        labels = [("mic", "🎙"), ("chat", "💬"), ("voice", "🔊" if self.cfg.get("ttsEngine") != "off" else "🔇"), ("settings", "⚙"), ("hide", "▫")]
+        x = W - 44; y = H / 2 - 90
+        out = []
+        for k, lb in labels:
+            out.append((k, lb, x, y, 32, 32)); y += 38
+        return out
+
+    def _paint_mic(self, p, W, H):
+        f = QFont("Microsoft YaHei UI", 9); p.setFont(f)
+        txt = "正在聆听… 再按一次结束"
+        fm = QFontMetrics(f)
+        tw = fm.horizontalAdvance(txt) + 56
+        rect = QRect(int(W / 2 - tw / 2), H - 74, tw, 28)
+        p.setPen(QPen(QColor(255, 110, 120, 150), 1)); p.setBrush(QColor(40, 8, 14, 230))
+        p.drawRoundedRect(rect, 14, 14)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(255, 68, 85))
+        p.drawEllipse(QPoint(rect.left() + 14, rect.center().y()), 4, 4)
+        p.setPen(QColor(255, 217, 217))
+        p.drawText(rect.adjusted(26, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, txt)
+        # 电平条
+        for k in range(5):
+            hh = 4 + 12 * (0.5 + 0.5 * math.sin(self.art.t * 9 + k * 1.2))
+            x = rect.right() - 40 + k * 6
+            p.setBrush(QColor(255, 150, 150)); p.setPen(Qt.NoPen)
+            p.drawRoundedRect(QRect(x, int(rect.center().y() - hh / 2), 4, int(hh)), 2, 2)
+
+    def mousePressEvent_handle_toolbar(self, pos):
+        pass
+
+    # 重写 press 以优先响应工具栏
+    def _hit_toolbar(self, pos):
+        if not (self.hovered or self.recording):
+            return None
+        for (key, label, x, y, w, h) in self._toolbar_buttons(self.width(), self.height()):
+            if QRect(int(x), int(y), int(w), int(h)).contains(pos.toPoint()):
+                return key
+        return None
+
+
+# 覆盖 mousePressEvent 以处理工具栏点击
+def _pet_mouse_press(self, e):
+    if e.button() == Qt.LeftButton:
+        key = self._hit_toolbar(e.position())
+        if key:
+            if key == "mic": self.toggle_mic()
+            elif key == "chat": self.open_chat()
+            elif key == "voice": self._toggle_voice()
+            elif key == "settings": self.open_settings()
+            elif key == "hide": self._hide_to_tray()
+            e.accept(); return
+    PetWindow._orig_mouse_press(self, e)
+
+
+PetWindow._orig_mouse_press = PetWindow.mousePressEvent
+PetWindow.mousePressEvent = _pet_mouse_press
+
+
+# ---------- 对话面板 ----------
+class ChatDialog(QtWidgets.QDialog):
+    def __init__(self, pet):
+        super().__init__(pet)
+        self.pet = pet
+        self.setWindowTitle("与心月狐说话")
+        self.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.resize(430, 460)
+        self.setStyleSheet("""
+            QDialog { background: #16101a; }
+            QLabel#head { color: #f4dca6; font-size: 14px; padding: 8px 10px; background: #3a1420; border-bottom: 1px solid #6b4a2a; }
+            QTextBrowser { background: #120c14; color: #f0e7d8; border: 1px solid #4a3520; border-radius: 8px; padding: 6px; font-size: 13px; }
+            QLineEdit { background: #1d1420; color: #f3ede2; border: 1px solid #6b4a2a; border-radius: 10px; padding: 8px 10px; font-size: 13px; }
+            QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #b3212b, stop:1 #6d0f18); color: #fff; border: 1px solid #b89152; border-radius: 10px; padding: 8px 14px; font-size: 13px; }
+            QPushButton:hover { background: #c62a36; }
+            QPushButton#mini { padding: 5px 10px; font-size: 12px; background: #2a1d26; }
+        """)
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(10, 10, 10, 10); lay.setSpacing(8)
+        head = QtWidgets.QHBoxLayout()
+        hl = QtWidgets.QLabel("☾ 与 心月狐 说话"); hl.setObjectName("head"); hl.setTextInteractionFlags(Qt.NoTextInteraction)
+        head.addWidget(hl, 1)
+        self.mic_btn = QtWidgets.QPushButton("🎙 语音"); self.mic_btn.setObjectName("mini"); self.mic_btn.clicked.connect(pet.toggle_mic)
+        head.addWidget(self.mic_btn)
+        lay.addLayout(head)
+        self.log = QtWidgets.QTextBrowser(); self.log.setOpenExternalLinks(False)
+        lay.addWidget(self.log, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.input = QtWidgets.QLineEdit(); self.input.setPlaceholderText("说点什么吧，回车发送…")
+        self.input.returnPressed.connect(self.send)
+        self.send_btn = QtWidgets.QPushButton("发送"); self.send_btn.clicked.connect(self.send)
+        row.addWidget(self.input, 1); row.addWidget(self.send_btn)
+        lay.addLayout(row)
+        hint = QtWidgets.QLabel("Enter 发送 · Esc 关闭"); hint.setStyleSheet("color:#9a8f82; font-size:11px;")
+        lay.addWidget(hint)
+        self.refresh()
+        self.input.setFocus()
+
+    def send(self):
+        t = self.input.text().strip()
+        if not t or self.pet.busy:
+            return
+        self.input.clear()
+        self.pet.user_says(t, "text")
+        self.refresh()
+
+    def refresh(self):
+        items = self.pet.transcript[-40:]
+        if not items:
+            html = '<div style="color:#9a8f82; font-size:12px; padding:8px;">心月狐正等着你开口呢。问问她今晚的月色，或者随便聊些什么。</div>'
+        else:
+            parts = []
+            for it in items:
+                txt = QtGui.QFont and html_escape(it["text"]) or ""
+                if it["who"] == "user":
+                    parts.append('<div style="margin:6px 0; text-align:right;"><span style="background:#8f1c26; color:#fff; padding:5px 9px; border-radius:8px; display:inline-block;">%s</span></div>' % txt)
+                elif it["who"] == "bot":
+                    parts.append('<div style="margin:6px 0;"><span style="color:#e2b76a; font-size:11px;">心月狐</span><br><span style="background:#3a2a1e; color:#f3e7d2; padding:5px 9px; border-radius:8px; display:inline-block;">%s</span></div>' % txt)
+                else:
+                    parts.append('<div style="margin:6px 0; color:#9a8f82; font-size:11px; text-align:center;">%s</div>' % txt)
+            html = "".join(parts)
+        self.log.setHtml("<html><body style='background:#120c14;'>%s</body></html>" % html)
+        self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+        self.send_btn.setEnabled(not self.pet.busy)
+        self.send_btn.setText("…" if self.pet.busy else "发送")
+
+    def closeEvent(self, e):
+        self.pet.on_chat_closed()
+        e.accept()
+
+
+def html_escape(s):
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+
+
+# ---------- 设置面板 ----------
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, pet):
+        super().__init__(pet)
+        self.pet = pet
+        self.setWindowTitle("心月狐 · 设置")
+        self.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.resize(440, 520)
+        self.setStyleSheet("""
+            QDialog { background: #16101a; }
+            QLabel { color: #d9d2c6; font-size: 12px; }
+            QLabel#title { color: #f4dca6; font-size: 14px; padding: 6px 4px; }
+            QGroupBox { border: 1px solid #3d2f1f; border-radius: 8px; margin-top: 10px; color: #e2b76a; font-size: 12px; padding-top: 6px; }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+            QLineEdit, QComboBox { background: #1d1420; color: #f0e9dc; border: 1px solid #5c4526; border-radius: 7px; padding: 5px 8px; font-size: 12px; }
+            QComboBox QAbstractItemView { background: #1d1420; color: #f0e9dc; selection-background-color: #8f1c26; outline: 0; }
+            QSlider::groove:horizontal { height: 4px; background: #4a3a2a; border-radius: 2px; }
+            QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: #e2b76a; }
+            QSlider::sub-page:horizontal { background: #b3212b; border-radius: 2px; }
+            QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #b3212b, stop:1 #6d0f18); color: #fff; border: 1px solid #b89152; border-radius: 9px; padding: 6px 14px; font-size: 12px; }
+            QPushButton#ghost { background: #2a1d26; color: #f4dca6; }
+            QCheckBox { color: #d9d2c6; font-size: 12px; }
+        """)
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(12, 12, 12, 12); lay.setSpacing(8)
+        title = QtWidgets.QLabel("☾ 心月狐 · 设置"); title.setObjectName("title"); lay.addWidget(title)
+        # 快捷问答
+        quick_row = QtWidgets.QHBoxLayout()
+        for qtxt in ("你是谁？", "今天几号？", "你会什么？", "夸夸我"):
+            b = QtWidgets.QPushButton(qtxt); b.setObjectName("ghost")
+            b.clicked.connect(lambda checked=False, t=qtxt: (pet._show_pet(), pet.user_says(t, "quick")))
+            quick_row.addWidget(b)
+        lay.addLayout(quick_row)
+
+        g1 = QtWidgets.QGroupBox("语音发声"); l1 = QtWidgets.QGridLayout(g1)
+        self.tts = QtWidgets.QComboBox(); self.tts.addItems(["auto", "off"]); self.tts.setItemText(0, "自动（神经语音，失败降级）"); self.tts.setItemText(1, "关闭语音（安静模式）")
+        self.tts.setCurrentText("off" if pet.cfg.get("ttsEngine") == "off" else "auto")
+        l1.addWidget(QtWidgets.QLabel("语音回复"), 0, 0); l1.addWidget(self.tts, 0, 1)
+        self.rate = QtWidgets.QSlider(Qt.Horizontal); self.rate.setRange(60, 160); self.rate.setValue(int(float(pet.cfg.get("ttsRate", 1)) * 100))
+        l1.addWidget(QtWidgets.QLabel("语速"), 1, 0); l1.addWidget(self.rate, 1, 1)
+        self.volume = QtWidgets.QSlider(Qt.Horizontal); self.volume.setRange(0, 100); self.volume.setValue(int(float(pet.cfg.get("ttsVolume", 0.9)) * 100))
+        l1.addWidget(QtWidgets.QLabel("音量"), 2, 0); l1.addWidget(self.volume, 2, 1)
+        self.lbl_rate = QtWidgets.QLabel("%d%%" % self.rate.value())
+        self.rate.valueChanged.connect(lambda v: self.lbl_rate.setText("%d%%" % v))
+        l1.addWidget(self.lbl_rate, 1, 2)
+        self.lbl_volume = QtWidgets.QLabel("%d%%" % self.volume.value())
+        self.volume.valueChanged.connect(lambda v: self.lbl_volume.setText("%d%%" % v))
+        l1.addWidget(self.lbl_volume, 2, 2)
+        self.test_btn = QtWidgets.QPushButton("▶ 试听一句"); self.test_btn.setObjectName("ghost"); self.test_btn.clicked.connect(pet.test_voice)
+        l1.addWidget(self.test_btn, 3, 0, 1, 2)
+        lay.addWidget(g1)
+
+        g2 = QtWidgets.QGroupBox("DeepSeek API"); l2 = QtWidgets.QGridLayout(g2)
+        self.key = QtWidgets.QLineEdit(); self.key.setEchoMode(QtWidgets.QLineEdit.Password)
+        if pet.cfg.get("apiKey"):
+            self.key.setPlaceholderText("已保存（尾号 %s），留空不修改" % pet.cfg["apiKey"][-4:])
+        else:
+            self.key.setPlaceholderText("sk-…")
+        l2.addWidget(QtWidgets.QLabel("API Key"), 0, 0); l2.addWidget(self.key, 0, 1)
+        self.state_lbl = QtWidgets.QLabel("已配置 ✓" if pet.cfg.get("apiKey") else "未配置")
+        self.state_lbl.setStyleSheet("color:#f4dca6; font-size:11px;"); l2.addWidget(self.state_lbl, 1, 1)
+        self.model = QtWidgets.QComboBox(); self.model.addItems(["deepseek-chat", "deepseek-reasoner"])
+        self.model.setCurrentText(pet.cfg.get("model", "deepseek-chat"))
+        l2.addWidget(QtWidgets.QLabel("模型"), 2, 0); l2.addWidget(self.model, 2, 1)
+        self.base = QtWidgets.QLineEdit(pet.cfg.get("baseUrl", "https://api.deepseek.com"))
+        l2.addWidget(QtWidgets.QLabel("接口地址"), 3, 0); l2.addWidget(self.base, 3, 1)
+        lay.addWidget(g2)
+
+        g3 = QtWidgets.QGroupBox("外观"); l3 = QtWidgets.QGridLayout(g3)
+        self.filter = QtWidgets.QComboBox(); self.filter.addItems(["原画", "月华", "绯月", "雾蓝", "鎏金", "夜色"]); self.filter.setCurrentIndex(["none", "moon", "crimson", "mist", "gold", "night"].index(pet.cfg.get("filter", "moon")) if pet.cfg.get("filter", "moon") in ["none", "moon", "crimson", "mist", "gold", "night"] else 1)
+        l3.addWidget(QtWidgets.QLabel("滤镜"), 0, 0); l3.addWidget(self.filter, 0, 1)
+        self.top = QtWidgets.QCheckBox("置顶显示"); self.top.setChecked(bool(pet.cfg.get("alwaysOnTop", True)))
+        l3.addWidget(self.top, 1, 0)
+        lay.addWidget(g3)
+
+        btns = QtWidgets.QHBoxLayout()
+        save = QtWidgets.QPushButton("保存"); save.clicked.connect(self.save)
+        close = QtWidgets.QPushButton("关闭"); close.setObjectName("ghost"); close.clicked.connect(self.close)
+        btns.addStretch(1); btns.addWidget(close); btns.addWidget(save)
+        lay.addLayout(btns)
+
+    def save(self):
+        patch = {
+            "ttsEngine": self.tts.currentText(),
+            "ttsRate": self.rate.value() / 100.0,
+            "ttsVolume": self.volume.value() / 100.0,
+            "model": self.model.currentText(),
+            "baseUrl": self.base.text().strip() or "https://api.deepseek.com",
+            "filter": ["none", "moon", "crimson", "mist", "gold", "night"][max(0, self.filter.currentIndex())],
+            "alwaysOnTop": self.top.isChecked(),
+        }
+        key = self.key.text().strip()
+        if key:
+            patch["apiKey"] = key
+        self.pet.apply_settings(patch)
+        self.state_lbl.setText("已配置 ✓" if self.pet.cfg.get("apiKey") else "未配置")
+        self.key.clear()
+        if self.pet.cfg.get("apiKey"):
+            self.key.setPlaceholderText("已保存（尾号 %s），留空不修改" % self.pet.cfg["apiKey"][-4:])
+        self.pet._show_bubble("设置已保存。")
+
+    def closeEvent(self, e):
+        self.pet.settings_dialog = None
+        e.accept()
+
+
+# ---------- 全局快捷键（Windows RegisterHotKey） ----------
+class HotkeyFilter(QtCore.QObject):
+    def __init__(self, pet):
+        super().__init__(pet)
+        self.pet = pet
+
+    def nativeEventFilter(self, event_type, message):
+        try:
+            if event_type == b"windows_generic_MSG" or event_type == "windows_generic_MSG":
+                import ctypes
+                from ctypes import wintypes
+                msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if msg.message == 0x0312 and msg.wParam == 1:
+                    QTimer.singleShot(0, pet_open_settings, self.pet)
+                    return True, 0
+        except Exception:
+            pass
+        return False, 0
+
+
+def pet_open_settings(pet):
+    pet._show_pet()
+    pet.open_settings()
+
+
+def register_hotkey(hotkey="Alt+Shift+X"):
+    try:
+        import ctypes
+        mods = 0
+        key = None
+        for part in hotkey.split("+"):
+            p = part.strip().lower()
+            if p == "alt": mods |= 0x0001
+            elif p == "ctrl" or p == "control": mods |= 0x0002
+            elif p == "shift": mods |= 0x0004
+            elif p == "win": mods |= 0x0008
+            elif len(p) == 1: key = ord(p.upper())
+        if key and ctypes.windll.user32.RegisterHotKey(None, 1, mods | 0x4000, key):
+            log("hotkey registered", hotkey)
+            return True
+    except Exception as e:
+        log("hotkey register failed", e)
+    return False
+
+
+# ---------- 主入口 ----------
+def main():
+    # 无控制台（pythonw / .pyw）时 stdout 可能为 None，先兜底
+    try:
+        if sys.stdout is None or sys.stderr is None:
+            devnull = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+            if sys.stdout is None:
+                sys.stdout = devnull
+            if sys.stderr is None:
+                sys.stderr = devnull
+    except Exception:
+        pass
+    # 记录启动环境（便于排查退出原因）
+    log("python:", sys.executable, "pid:", os.getpid(), "argv:", sys.argv[:3], "env_debug:", repr(os.environ.get("PY_QT_DEBUG") or ""))
+    # 无控制台启动时不打印 Qt 调试信息，避免无 stdout 环境崩溃
+    os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
+    # 高 DPI
+    os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("心月狐桌宠")
+    app.setQuitOnLastWindowClosed(False)
+    # 全局快捷键：用 Windows 原生热键（通过 ctypes 独立注册，MSG 循环里由 Qt 事件循环分发）
+    # 单实例（窗口未出现在任务栏，用命名互斥量即可；XINYUE_ALLOW_MULTI=1 可绕过，供调试/测试）
+    try:
+        import ctypes
+        _HANDLE = ctypes.windll.kernel32.CreateMutexW(None, False, "XinyueHuPetQtMutex")
+        if ctypes.windll.kernel32.GetLastError() == 183 and not os.environ.get("XINYUE_ALLOW_MULTI"):  # ERROR_ALREADY_EXISTS
+            QtWidgets.QMessageBox.information(None, "心月狐", "心月狐已经在桌面上啦～在右下角托盘里找她吧。")
+            log("second instance detected; exiting")
+            return 0
+    except Exception:
+        pass
+    # 图标
+    app.setWindowIcon(QIcon(os.path.join(ASSETS, "icon.ico")))
+
+    pet = PetWindow()
+    register_hotkey(pet.cfg.get("hotkey", "Alt+Shift+X"))
+    pet.show()
+    pet.raise_()
+    # 让无边框窗口不做关闭即隐藏（Qt.Tool 窗口失活后默认可能被关闭），由托盘接管显示/隐藏
+    try:
+        pet.setAttribute(Qt.WA_QuitOnClose, False)
+    except Exception:
+        pass
+    # 保持窗口长期存活：周期性确保可见、确保语音服务活着（除非用户主动隐藏/退出）
+    pet._want_visible = True
+
+    def _keep_alive():
+        try:
+            if getattr(pet, "_quitting", False):
+                return
+            if not pet.isVisible() and getattr(pet, "_want_visible", True):
+                pet.show()
+            if not pet.voice.tts_alive():
+                pet.voice.start_tts()
+            if not pet.voice.stt_alive():
+                pet.voice.start_stt()
+        except Exception:
+            pass
+    ka = QTimer(app); ka.timeout.connect(_keep_alive); ka.start(4000)
+    log("app started; visible:", pet.isVisible(), "geometry:", pet.geometry())
+    # 挂机小动作：长时间无交互时低概率自娱自乐
+    def _idle_tick():
+        try:
+            if pet.isVisible() and not pet.busy and pet.state in ("idle",) and not pet.recording and not pet.chat_open and not pet.settings_open:
+                if random.random() < 0.06:
+                    pet.set_mood(random.choice(["happy", "playful", "sleepy", "shy", "thinking"]))
+                    if random.random() < 0.45:
+                        pet._show_bubble(random.choice(["唔……月光正好。", "旅人，发什么呆呢？", "要不要说说话？", "夜风有点凉呢。"]))
+        except Exception:
+            pass
+    idle_timer = QTimer(app)
+    idle_timer.timeout.connect(_idle_tick)
+    idle_timer.start(30000)
+    # 开发调试：PY_QT_DEBUG=秒数 时自动退出（仅在显式设置且为正数时生效）
+    try:
+        _dbg = float(os.environ.get("PY_QT_DEBUG") or 0)
+    except Exception:
+        _dbg = 0
+    if _dbg > 0:
+        QTimer.singleShot(int(_dbg * 1000), pet._quit)
+    # 应用退出由托盘/右键菜单的「退出」控制：忽略外部关闭请求，仅在 _quitting 标志置位时真正退出
+    class _Guard(QtCore.QObject):
+        def eventFilter(self, obj, ev):
+            try:
+                if obj is pet and ev.type() == QtCore.QEvent.Close and not getattr(pet, "_quitting", False):
+                    ev.ignore()
+                    return True
+            except Exception:
+                pass
+            return False
+    guard = _Guard(pet)
+    pet.installEventFilter(guard)
+    for _setter, _val in ((app.setQuitOnLastWindowClosed, False),):
+        _setter(_val)
+    code = 0
+    for _round in range(400):
+        code = app.exec()
+        log("app event loop exited with code", code, "visible:", pet.isVisible(), "quitting:", getattr(pet, "_quitting", False))
+        if getattr(pet, "_quitting", False):
+            break
+        try:
+            pet.show()
+        except Exception:
+            break
+        try:
+            pet.voice.start_tts(); pet.voice.start_stt()
+        except Exception:
+            pass
+    pet.voice.stop_all()
+    return code
+
+
+if __name__ == "__main__":
+    # 记录真实启动参数，便于排查（不输出到控制台，避免 .pyw 无窗口环境下崩溃）
+    sys.exit(main())
