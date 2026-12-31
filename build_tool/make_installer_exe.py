@@ -74,7 +74,7 @@ def make_shortcut(lnk, target, workdir, icon):
                    creationflags=0x08000000, capture_output=True, timeout=30)
 
 
-def do_install(zip_path, progress, finish):
+def do_install(zip_path, install_dir, progress, finish):
     try:
         progress(5, "正在解压安装包...")
         tmp = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "xinyuehu_install_%s" % os.getpid())
@@ -96,23 +96,30 @@ def do_install(zip_path, progress, finish):
         progress(72, "写入安装目录...")
         subprocess.run(["taskkill", "/im", APP_EXE, "/f"], creationflags=0x08000000, capture_output=True, timeout=20)
         time.sleep(0.6)
-        if os.path.isdir(INSTALL_DIR):
-            shutil.rmtree(INSTALL_DIR, ignore_errors=True)
-        shutil.copytree(src, INSTALL_DIR)
+        if os.path.isdir(install_dir):
+            shutil.rmtree(install_dir, ignore_errors=True)
+        shutil.copytree(src, install_dir)
         progress(90, "创建快捷方式...")
         os.makedirs(START_MENU, exist_ok=True)
         os.makedirs(DATA_DIR, exist_ok=True)
-        exe = os.path.join(INSTALL_DIR, APP_EXE)
-        icon = os.path.join(INSTALL_DIR, "_internal", "app", "assets", "icon.ico")
+        exe = os.path.join(install_dir, APP_EXE)
+        icon = os.path.join(install_dir, "_internal", "app", "assets", "icon.ico")
         try:
-            make_shortcut(os.path.join(START_MENU, APP_NAME + ".lnk"), exe, INSTALL_DIR, icon)
+            make_shortcut(os.path.join(START_MENU, APP_NAME + ".lnk"), exe, install_dir, icon)
             desktop = os.path.join(os.path.expanduser("~"), "Desktop")
             if os.path.isdir(desktop):
-                make_shortcut(os.path.join(desktop, APP_NAME + ".lnk"), exe, INSTALL_DIR, icon)
+                make_shortcut(os.path.join(desktop, APP_NAME + ".lnk"), exe, install_dir, icon)
         except Exception:
             pass
         try:
-            with open(os.path.join(INSTALL_DIR, "uninstall.bat"), "w", encoding="utf-8") as f:
+            # 记住安装位置，供卸载脚本定位自己
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(os.path.join(DATA_DIR, "install_location.txt"), "w", encoding="utf-8") as f:
+                f.write(install_dir)
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(install_dir, "uninstall.bat"), "w", encoding="utf-8") as f:
                 f.write('@echo off\r\nchcp 65001 >nul\r\necho 正在卸载心月狐桌宠（保留设置）...\r\n'
                         'taskkill /im %s /f >nul 2>nul\r\ntimeout /t 1 /nobreak >nul\r\n'
                         'cd /d "%%~dp0"\r\nrd /s /q "%%~dp0"\r\n'
@@ -129,34 +136,85 @@ def do_install(zip_path, progress, finish):
         finish(None, str(e))
 
 
+def _default_install_dir():
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "XinyuehuPet")
+
+
 class Win(QtWidgets.QWidget):
     def __init__(self, zip_path):
         super().__init__()
         self.zip_path = zip_path
+        self.install_dir = _default_install_dir()
         self.setWindowTitle("心月狐桌宠 · 安装")
-        self.setFixedSize(430, 280)
+        self.setFixedSize(480, 360)
         self.setStyleSheet("QWidget{background:#16101a;color:#f0e9dc;font-size:13px;}"
                            "QProgressBar{border:1px solid #8a6a3a;border-radius:6px;background:#241a22;height:18px;text-align:center;}"
                            "QProgressBar::chunk{background:#b3212b;}"
                            "QPushButton{background:#b3212b;color:#fff;border:1px solid #b89152;border-radius:8px;padding:7px 22px;font-size:13px;}"
-                           "QPushButton:disabled{background:#3a2a2e;color:#8a7a70;}")
+                           "QPushButton:disabled{background:#3a2a2e;color:#8a7a70;}"
+                           "QPushButton#ghost{background:#2a1d26;color:#f4dca6;border:1px solid #6b4a2a;padding:6px 12px;}"
+                           "QLineEdit{background:#1d1420;color:#f0e9dc;border:1px solid #6b4a2a;border-radius:7px;padding:6px 8px;font-size:12px;}"
+                           "QLineEdit:disabled{color:#8a7a70;}")
         lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(26, 22, 26, 20); lay.setSpacing(10)
         title = QtWidgets.QLabel("☾ 心月狐桌宠"); title.setStyleSheet("font-size:20px;color:#f4dca6;font-weight:bold;")
         lay.addWidget(title)
-        desc = QtWidgets.QLabel("将安装到：\n%s\n（含运行时、语音依赖与本地语音模型，约 700MB）" % INSTALL_DIR)
-        desc.setWordWrap(True); desc.setStyleSheet("color:#bfb5a5;font-size:11.5px;")
+        desc = QtWidgets.QLabel("含运行时、语音依赖与本地语音模型，约 700MB。")
+        desc.setStyleSheet("color:#bfb5a5;font-size:11.5px;")
         lay.addWidget(desc)
+        lay.addWidget(QtWidgets.QLabel("安装位置："))
+        row = QtWidgets.QHBoxLayout()
+        self.path_edit = QtWidgets.QLineEdit(self.install_dir)
+        self.path_edit.textChanged.connect(self._on_path_changed)
+        row.addWidget(self.path_edit, 1)
+        self.browse_btn = QtWidgets.QPushButton("更改…"); self.browse_btn.setObjectName("ghost")
+        self.browse_btn.clicked.connect(self.browse)
+        row.addWidget(self.browse_btn)
+        lay.addLayout(row)
+        self.hint = QtWidgets.QLabel("可修改路径，或点「更改…」选择文件夹；已有旧版本会被覆盖。")
+        self.hint.setStyleSheet("color:#918779;font-size:11px;"); self.hint.setWordWrap(True)
+        lay.addWidget(self.hint)
         lay.addStretch(1)
         self.bar = QtWidgets.QProgressBar(); self.bar.setRange(0, 100); self.bar.setValue(0)
         lay.addWidget(self.bar)
         self.status = QtWidgets.QLabel("准备就绪"); self.status.setStyleSheet("color:#e2b76a;")
         lay.addWidget(self.status)
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
         self.btn = QtWidgets.QPushButton("开始安装"); self.btn.clicked.connect(self.start)
-        lay.addWidget(self.btn, 0, QtCore.Qt.AlignRight)
+        btn_row.addWidget(self.btn)
+        lay.addLayout(btn_row)
+
+    def _on_path_changed(self, text):
+        t = (text or "").strip().strip('"')
+        if t:
+            self.install_dir = os.path.abspath(os.path.expandvars(os.path.expanduser(t)))
+
+    def browse(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "选择安装位置", self.install_dir if os.path.isdir(self.install_dir) else os.path.dirname(self.install_dir))
+        if d:
+            # 若用户选中了父目录，自动追加应用名，避免把整个目录当安装目录
+            d = os.path.abspath(d)
+            if os.path.basename(d).lower() in ("desktop", "下载", "downloads", "documents", "文档", "programs"):
+                d = os.path.join(d, APP_NAME)
+            self.path_edit.setText(d)
+            self.install_dir = d
 
     def start(self):
+        self._on_path_changed(self.path_edit.text())
+        if not self.install_dir:
+            self.status.setText("请填写安装位置。"); return
+        try:
+            os.makedirs(self.install_dir, exist_ok=True)
+            probe = os.path.join(self.install_dir, ".write_test")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+        except Exception as e:
+            self.status.setText("该目录不可写：" + str(e))
+            return
+        self.path_edit.setEnabled(False); self.browse_btn.setEnabled(False)
         self.btn.setEnabled(False); self.btn.setText("安装中...")
-        threading.Thread(target=do_install, args=(self.zip_path, self.progress, self.finish), daemon=True).start()
+        threading.Thread(target=do_install, args=(self.zip_path, self.install_dir, self.progress, self.finish), daemon=True).start()
 
     def progress(self, pct, msg):
         QtCore.QMetaObject.invokeMethod(self, "set_p", QtCore.Qt.QueuedConnection,
