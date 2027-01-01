@@ -35,7 +35,7 @@ class MockHandler(BaseHTTPRequestHandler):
             self.send_response(402); self.send_header("Content-Type", "application/json"); self.end_headers()
             self.wfile.write(json.dumps({"error": {"message": "Insufficient Balance"}}).encode())
             return
-        content = "咳……旅人这张嘴。再夸下去，我身上的月色都要红了。\n{\"emotion\":\"shy\"}"
+        content = "咳……你这张嘴。再夸下去，我身上的月色都要红了。\n{\"emotion\":\"shy\"}"
         data = {"choices": [{"message": {"role": "assistant", "content": content}}]}
         b = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers()

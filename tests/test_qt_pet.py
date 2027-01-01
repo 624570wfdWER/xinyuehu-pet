@@ -21,7 +21,10 @@ class TestPersonaAndParsing(unittest.TestCase):
     def test_prompt_mentions_character(self):
         self.assertIn("心月狐", self.persona.prompt)
         self.assertIn("鸣潮", self.persona.prompt)
-        self.assertIn("旅人", self.persona.prompt)
+        # 称呼：直接称对方「你」，不再用「旅人」
+        self.assertIn("称对方「你」", self.persona.prompt)
+        for g in self.persona.greetings:
+            self.assertNotIn("旅人", g)
 
     def test_local_answer_identity(self):
         r = self.persona.local_answer("你是谁？")
@@ -43,9 +46,9 @@ class TestPersonaAndParsing(unittest.TestCase):
         self.assertEqual(emo, "happy")
 
     def test_parse_reply_bracket_tag(self):
-        text, emo = self.persona.parse_reply("[害羞] 旅人别取笑我了")
+        text, emo = self.persona.parse_reply("[害羞] 别取笑我了")
         self.assertEqual(emo, "shy")
-        self.assertEqual(text, "旅人别取笑我了")
+        self.assertEqual(text, "别取笑我了")
 
     def test_parse_reply_unknown_emotion_defaults(self):
         text, emo = self.persona.parse_reply('好的{"emotion":"weird"}')

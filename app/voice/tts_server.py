@@ -31,21 +31,22 @@ _PYLIB = os.environ.get("XINYUE_VOICE_PYLIB") or os.path.join(HERE, "pylib")
 if os.path.isdir(_PYLIB) and _PYLIB not in sys.path:
     sys.path.insert(0, _PYLIB)
 
-VOICE = "zh-CN-XiaoxiaoNeural"
+VOICE = os.environ.get("XINYUE_TTS_VOICE") or "zh-CN-XiaoyiNeural"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("XINYUE_TTS_PORT", "17322"))
 
 # 语速 / 音高相对基准的偏移，按角色情绪做微调（edge-tts 的 rate/pitch 用百分比与 Hz）
+# 晓伊（Xiaoyi）比晓晓更年轻灵动，配心月狐的慵懒狡黠；整体压低语速、音高略提，带一点耳语感。
 STYLES = {
-    "normal":   {"rate": "-4%",  "pitch": "+2Hz"},
-    "happy":    {"rate": "+6%",  "pitch": "+14Hz"},
-    "playful":  {"rate": "+8%",  "pitch": "+10Hz"},
-    "shy":      {"rate": "-8%",  "pitch": "+4Hz"},
-    "sad":      {"rate": "-12%", "pitch": "-10Hz"},
-    "sleepy":   {"rate": "-16%", "pitch": "-6Hz"},
-    "angry":    {"rate": "+2%",  "pitch": "-2Hz"},
-    "cold":     {"rate": "-6%",  "pitch": "+0Hz"},
-    "thinking": {"rate": "-8%",  "pitch": "-2Hz"},
+    "normal":   {"rate": "-8%",  "pitch": "+4Hz"},
+    "happy":    {"rate": "+2%",  "pitch": "+12Hz"},
+    "playful":  {"rate": "+4%",  "pitch": "+8Hz"},
+    "shy":      {"rate": "-12%", "pitch": "+2Hz"},
+    "sad":      {"rate": "-14%", "pitch": "-8Hz"},
+    "sleepy":   {"rate": "-18%", "pitch": "-4Hz"},
+    "angry":    {"rate": "-2%",  "pitch": "-3Hz"},
+    "cold":     {"rate": "-10%", "pitch": "-1Hz"},
+    "thinking": {"rate": "-10%", "pitch": "+0Hz"},
 }
 
 
@@ -91,13 +92,25 @@ def sapi_synth(text: str, style: str) -> bytes:
     tmp = os.path.join(tempfile.gettempdir(), f"xinyue_sapi_{os.getpid()}_{int(time.time()*1000)}.wav")
     rate = {"happy": 2, "playful": 2, "sad": -2, "sleepy": -3, "shy": -1}.get(style, 0)
     ps = f"""
-$voice = New-Object -ComObject SAPI.SpVoice
-$out = New-Object -ComObject SAPI.SpFileStream
-$out.Open('{tmp}', 3, $false)
-$voice.AudioOutputStream = $out
-$voice.Rate = {rate}
-$voice.Speak([Console]::In.ReadToEnd()) | Out-Null
-$out.Close()
+try {{
+    Add-Type -AssemblyName System.Speech
+    $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $voiceNames = @($synth.GetInstalledVoices() | ForEach-Object {{ $_.VoiceInfo.Name }})
+    $pick = ($voiceNames | Where-Object {{ $_ -match 'Huihui|Yaoyao|Kangkang|Xiaoxiao' }} | Select-Object -First 1)
+    if ($pick) {{ $synth.SelectVoice($pick) }}
+    $synth.Rate = {rate}
+    $synth.SetOutputToWaveFile('{tmp}')
+    $synth.Speak([Console]::In.ReadToEnd())
+    $synth.Dispose()
+}} catch {{
+    $voice = New-Object -ComObject SAPI.SpVoice
+    $out = New-Object -ComObject SAPI.SpFileStream
+    $out.Open('{tmp}', 3, $false)
+    $voice.AudioOutputStream = $out
+    $voice.Rate = {rate}
+    $voice.Speak([Console]::In.ReadToEnd()) | Out-Null
+    $out.Close()
+}}
 """
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],

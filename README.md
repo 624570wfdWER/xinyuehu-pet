@@ -81,7 +81,8 @@ python app_qt\setup_voice_model.py
 ## 四、语音链路
 
 ### 回复（TTS）
-- `app/voice/tts_server.py`（127.0.0.1:17322）用 **edge-tts**（微软 Neural 中文女声 `zh-CN-XiaoxiaoNeural`）合成，按情绪调整语速/音高；
+- `app/voice/tts_server.py`（127.0.0.1:17322）用 **edge-tts**（微软 Neural 中文女声 `zh-CN-XiaoyiNeural` 晓伊）合成，按情绪调整语速/音高；
+  可用环境变量 `XINYUE_TTS_VOICE` 换成其他 edge 音色（如 `zh-CN-XiaoxiaoNeural`）。
   主程序用 **QtMultimedia** 播放到系统默认扬声器。
 - 若在线合成失败 → 降级到 Windows 自带 SAPI 语音；`设置 → 语音回复 → 关闭语音` 可安静模式。
 
