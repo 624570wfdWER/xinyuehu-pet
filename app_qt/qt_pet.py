@@ -1003,6 +1003,12 @@ class PetWindow(QtWidgets.QWidget):
         self.rec_started = 0.0
         self.rec_timer = QTimer(self); self.rec_timer.timeout.connect(self._rec_tick); self.rec_timer.setInterval(120)
         self.mic_level = 0.0
+        # 持续语音模式：开启后自动循环「聆听 → 回答 → 播报 → 再聆听」直到手动关闭
+        self.voice_session = False
+        self.voice_busy_until = 0.0        # STT/回复/播报处理中，暂停聆听
+        self.voice_next_listen_at = 0.0    # 下次开始聆听的时间戳
+        self.voice_session_timer = QTimer(self); self.voice_session_timer.timeout.connect(self._voice_session_tick); self.voice_session_timer.setInterval(350)
+        self._last_speech_ts = 0.0
         self.recent_bubble_text = ""
         self._pend_drag_local = None
         # 面部捕捉状态
@@ -1083,9 +1089,9 @@ class PetWindow(QtWidgets.QWidget):
             self.set_mood("cold")
         else:
             self.set_mood("normal")
-        # 主动发言（带冷却）：识别到与上一次不同的表情，或超过冷却间隔
+        # 主动发言（带冷却）：识别到与上一次不同的表情，或超过冷却间隔；语音会话期间不抢话
         now = time.time()
-        if self.cfg.get("faceAutoSpeak", True) and not self.busy and not self.recording:
+        if self.cfg.get("faceAutoSpeak", True) and not self.busy and not self.recording and not self.voice_session:
             changed = label != getattr(self, "_face_last_valid_label", "")
             if (changed or now - self.face_last_speak > max(8, int(self.cfg.get("faceInterval", 25)))) \
                     and now - self.face_last_speak > 8:
@@ -1096,7 +1102,7 @@ class PetWindow(QtWidgets.QWidget):
                 self.face_auto_timer.start(1200)
 
     def _auto_speak_request(self):
-        if self.cfg.get("faceEnabled") and self.cfg.get("faceAutoSpeak", True):
+        if self.cfg.get("faceEnabled") and self.cfg.get("faceAutoSpeak", True) and not self.voice_session:
             self.face_auto_busy = True
             self.auto_speak(self.face_label or "neutral")
 
@@ -1211,6 +1217,9 @@ class PetWindow(QtWidgets.QWidget):
         self.a_mute.triggered.connect(self._toggle_mute_menu); menu.addAction(self.a_mute)
         self.a_face = QAction("面部捕捉（看表情说话）", self); self.a_face.setCheckable(True); self.a_face.setChecked(bool(self.cfg.get("faceEnabled")))
         self.a_face.triggered.connect(self.set_face_enabled); menu.addAction(self.a_face)
+        self.a_voice = QAction("语音会话（持续聆听）", self); self.a_voice.setCheckable(True); self.a_voice.setChecked(False)
+        self.a_voice.triggered.connect(self._toggle_voice_session_action); menu.addAction(self.a_voice)
+        self.menu_voice = menu  # 用于 contextMenuEvent 同步勾选态
         menu.addSeparator()
         a_set = QAction("设置…", self); a_set.triggered.connect(self.open_settings); menu.addAction(a_set)
         menu.addSeparator()
@@ -1252,6 +1261,9 @@ class PetWindow(QtWidgets.QWidget):
         if checked:
             self.stop_audio()
 
+    def _toggle_voice_session_action(self, checked=False):
+        self.toggle_mic()
+
     def set_face_enabled(self, checked=False):
         self.set_face_enabled_internal(bool(checked))
 
@@ -1283,6 +1295,10 @@ class PetWindow(QtWidgets.QWidget):
     def _quit(self, reason="?"):
         self._quitting = True
         log("quit requested")
+        try:
+            self.stop_voice_session(bubble="")
+        except Exception:
+            pass
         try:
             if self.face is not None:
                 self.face.stop()
@@ -1372,6 +1388,8 @@ class PetWindow(QtWidgets.QWidget):
         a_set.triggered.connect(self.open_settings)
         a_mute = menu.addAction("🔊 语音" if self.cfg.get("ttsEngine") != "off" else "🔇 语音（已静音）")
         a_mute.triggered.connect(self._toggle_voice)
+        a_session = menu.addAction("🎙 退出语音会话" if self.voice_session else "🎙 开始语音会话（持续聆听）")
+        a_session.triggered.connect(self.toggle_mic)
         a_hide = menu.addAction("▫ 隐藏到托盘")
         a_hide.triggered.connect(self.hide)
         menu.addSeparator()
@@ -1389,11 +1407,19 @@ class PetWindow(QtWidgets.QWidget):
         save_config(self.cfg)
         if self.cfg["ttsEngine"] == "off":
             self.stop_audio()
-            self._show_bubble("……好吧，我不出声。")
+            if self.voice_session:
+                self.stop_voice_session(bubble="……好吧，我不出声。")
+            else:
+                self._show_bubble("……好吧，我不出声。")
         else:
             self._show_bubble("那便让你听听我的声音。")
         if self.tray and hasattr(self, "a_mute"):
             self.a_mute.setChecked(self.cfg["ttsEngine"] == "off")
+        self.update()
+
+    def toggle_voice_session(self):
+        """供设置/托盘/右键菜单调用：开启或结束持续语音模式。"""
+        self.toggle_mic()
 
     # ---------- 对话 ----------
     def open_chat(self):
@@ -1471,13 +1497,19 @@ class PetWindow(QtWidgets.QWidget):
             log("finish_ask but not busy (stale?)", text)
         self.busy = False
         if not res:
-            self.set_state("idle"); self.set_mood("normal"); return
+            self.set_state("idle"); self.set_mood("normal")
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 1.0
+            return
         if not res.get("ok"):
             msg = res.get("error") or "心月狐走神了，再问一次吧。"
             self.set_state("idle"); self.set_mood("sad")
             self._show_bubble(msg)
             self.add_transcript("sys", msg)
-            # 不主动弹设置，只在气泡与对话里提示（避免打断体验）
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 1.5
             return
         reply = res["text"]
         emo = res.get("emotion", "normal")
@@ -1489,6 +1521,10 @@ class PetWindow(QtWidgets.QWidget):
         self.save_history()
         if self.cfg.get("ttsEngine") != "off":
             self.speak_reply(reply, emo)
+        elif self.voice_session:
+            # 安静模式下不播报，等用户说话后继续聆听
+            self.voice_busy_until = 0.0
+            self.voice_next_listen_at = time.time() + 0.8
 
     def save_history(self):
         try:
@@ -1508,10 +1544,19 @@ class PetWindow(QtWidgets.QWidget):
 
     def speak_reply(self, text, emotion):
         if self.cfg.get("ttsEngine") == "off":
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 0.8
             return
         clean = re.sub(r"https?://\S+", "", text or "")[:420]
         if not clean.strip():
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 0.5
             return
+        if self.voice_session:
+            # 播报+朗读期间不立刻开麦，避免录到自己的声音
+            self.voice_busy_until = time.time() + 120
         if not self.voice.tts_alive():
             self.voice.start_tts()
             QTimer.singleShot(1500, lambda: self._speak_audio(clean, emotion))
@@ -1529,6 +1574,10 @@ class PetWindow(QtWidgets.QWidget):
 
     def _play_bytes(self, data):
         if not data:
+            if self.voice_session:
+                # 播报失败也别卡住，继续下一轮聆听
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 0.8
             return
         try:
             with open(self.tmp_audio, "wb") as f:
@@ -1539,26 +1588,109 @@ class PetWindow(QtWidgets.QWidget):
             log("playing tts", len(data), "bytes")
         except Exception as e:
             log("play failed", e)
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 0.8
 
     def _on_play_state(self, st):
         if st == QtMultimedia.QMediaPlayer.PlayingState:
             self.set_state("speaking")
+            if self.voice_session:
+                self.voice_busy_until = time.time() + 120
         elif st in (QtMultimedia.QMediaPlayer.StoppedState, QtMultimedia.QMediaPlayer.PausedState):
             if self.state == "speaking":
                 self.set_state("thinking" if self.busy else "idle")
+            if self.voice_session and not self.busy and not self.recording:
+                # 播报结束 → 稍等片刻重新开始聆听
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 0.9
         self.update()
 
     def _on_play_error(self, e, msg):
         log("player error", e, msg)
         if self.state == "speaking":
             self.set_state("idle")
+        if self.voice_session and not self.busy and not self.recording:
+            self.voice_busy_until = 0.0
+            self.voice_next_listen_at = time.time() + 0.9
 
     # ---------- 语音输入（录音 → STT → 对话） ----------
     def toggle_mic(self):
-        if self.recording:
-            self._stop_recording(True)
+        """点击麦克风：进入/退出【持续语音模式】。
+        持续模式：自动循环 聆听 → 转写 → 回答 → 播报 → 再聆听，
+        直到用户再次点击麦克风 / 右键或托盘里关闭，或手动点「停止」。
+        """
+        if self.voice_session:
+            self.stop_voice_session()
         else:
-            self._start_recording()
+            self.start_voice_session()
+
+    # ---- 持续语音模式 ----
+    def start_voice_session(self):
+        if self.voice_session:
+            return
+        if not self.voice.stt_alive():
+            self.voice.start_stt()
+        self.voice_session = True
+        self.voice_next_listen_at = 0.0
+        self.voice_busy_until = 0.0
+        log("voice session started")
+        self._show_bubble("嗯，我在听。说完直接说就行；再按一次麦克风或右键「退出语音会话」就停。")
+        self.voice_session_timer.start()
+        if self.tray and hasattr(self, "a_voice"):
+            self.a_voice.setChecked(True)
+        dlg = getattr(self, "settings_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.sync_voice_session_ui()
+            except Exception:
+                pass
+        # 若正在播报，先停下再开始听
+        self.stop_audio()
+        self._voice_session_tick()
+
+    def stop_voice_session(self, bubble="好，那我先不听了。"):
+        was = self.voice_session
+        self.voice_session = False
+        try:
+            self.voice_session_timer.stop()
+        except Exception:
+            pass
+        if self.recording:
+            self._stop_recording(False)
+        log("voice session stopped")
+        if self.tray and hasattr(self, "a_voice"):
+            self.a_voice.setChecked(False)
+        self.set_state("idle")
+        if was and bubble:
+            self._show_bubble(bubble)
+        # 设置面板里的按钮/提示文字同步
+        dlg = getattr(self, "settings_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.sync_voice_session_ui()
+            except Exception:
+                pass
+
+    def _voice_session_tick(self):
+        """持续模式心跳：按状态机推进聆听/等待。"""
+        if not self.voice_session:
+            self.voice_session_timer.stop()
+            return
+        now = time.time()
+        if self.recording:
+            return
+        if self.busy:
+            return
+        if now < self.voice_busy_until:
+            return
+        if now < self.voice_next_listen_at:
+            return
+        # 若语音服务还在启动，先等 STT 就绪（最多等 45 秒）
+        if not self.voice.stt_alive():
+            self.voice_next_listen_at = now + 1.0
+            return
+        self._start_recording()
 
     def _start_recording(self):
         if self.recording:
@@ -1568,7 +1700,11 @@ class PetWindow(QtWidgets.QWidget):
         dev = QtMultimedia.QMediaDevices.defaultAudioInput()
         if dev.isNull():
             self._show_bubble("没有检测到麦克风设备呢。")
-            self.set_state("idle"); return
+            self.set_state("idle")
+            if self.voice_session:
+                self.voice_session_timer.stop()
+                self.voice_session = False
+            return
         fmt = QtMultimedia.QAudioFormat()
         fmt.setSampleRate(16000); fmt.setChannelCount(1); fmt.setSampleFormat(QtMultimedia.QAudioFormat.Int16)
         if not dev.isFormatSupported(fmt):
@@ -1607,6 +1743,7 @@ class PetWindow(QtWidgets.QWidget):
             if self.rec_silence > 1.4:
                 self._stop_recording(True)
                 return
+        # 单次最长 15 秒（持续模式下也不无限录）
         if el > 15.0:
             self._stop_recording(True)
 
@@ -1626,8 +1763,14 @@ class PetWindow(QtWidgets.QWidget):
             pass
         self.set_state("idle")
         if not send or len(raw) < 1600:
+            # 静音/太短：持续模式下不提示失败、继续下一轮聆听
+            if self.voice_session:
+                self.voice_next_listen_at = time.time() + 1.0
+                return
             self._show_bubble("没有录到声音呢，再靠近些麦克风试试。")
             return
+        if self.voice_session:
+            self.voice_busy_until = time.time() + 120
         wav = self._make_wav(raw)
         self.set_state("thinking")
         self._show_bubble("正在转写……", hold=False)
@@ -1662,10 +1805,23 @@ class PetWindow(QtWidgets.QWidget):
         self.set_state("idle")
         if not res or not res.get("ok"):
             msg = "没听清：" + ((res or {}).get("error") or "转写失败")
-            self.set_mood("sad"); self._show_bubble(msg); self.add_transcript("sys", msg); return
+            self.set_mood("sad"); self._show_bubble(msg); self.add_transcript("sys", msg)
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 1.5
+            return
         text = (res.get("text") or "").strip()
+        # 持续模式下空转写（静音/噪声）不打扰，1 秒后继续听
+        if not text and self.voice_session:
+            self.voice_busy_until = 0.0
+            self.voice_next_listen_at = time.time() + 1.0
+            return
         if not text:
-            self._show_bubble("我没听清……旅人再说一次？"); return
+            self._show_bubble("我没听清……旅人再说一次？")
+            if self.voice_session:
+                self.voice_busy_until = 0.0
+                self.voice_next_listen_at = time.time() + 1.0
+            return
         if self.chat_open and getattr(self, "chat_dialog", None):
             self.chat_dialog.input.setText(text)
         self.user_says(text, source="voice")
@@ -1678,6 +1834,10 @@ class PetWindow(QtWidgets.QWidget):
             except Exception:
                 pass
         self.settings_dialog = SettingsDialog(self)
+        try:
+            self.settings_dialog.sync_voice_session_ui()
+        except Exception:
+            pass
         self.settings_dialog.show()
         self.settings_dialog.raise_()
 
@@ -1719,8 +1879,8 @@ class PetWindow(QtWidgets.QWidget):
         # 气泡
         if self.recent_bubble_text:
             self._paint_bubble(p, W, H, self.recent_bubble_text)
-        # 工具栏（悬停）
-        if self.hovered or self.recording:
+        # 工具栏（悬停，或持续语音模式下常显）
+        if self.hovered or self.recording or self.voice_session:
             self._paint_toolbar(p, W, H)
         # 录音指示
         if self.recording:
@@ -1731,9 +1891,11 @@ class PetWindow(QtWidgets.QWidget):
         labels = {"idle": "心月狐", "thinking": "思索中…", "speaking": "说话中…", "listening": "聆听中…", "dragging": "嗯？"}
         mood_l = {"happy": "心月狐 · 愉悦", "playful": "心月狐 · 狡黠", "shy": "心月狐 · 赧然", "sad": "心月狐 · 低落", "sleepy": "心月狐 · 倦意", "angry": "心月狐 · 不悦", "cold": "心月狐 · 清冷", "thinking": "心月狐 · 沉思"}
         text = labels.get(self.state, "心月狐")
-        if self.state == "idle" and self.mood in mood_l:
+        if self.state == "idle" and self.voice_session:
+            text = "心月狐 · 语音会话中"
+        elif self.state == "idle" and self.mood in mood_l:
             text = mood_l[self.mood]
-        if self.state == "idle" and self.cfg.get("faceEnabled"):
+        if self.state == "idle" and self.cfg.get("faceEnabled") and not self.voice_session:
             lab = self.face_label
             if lab and lab in FaceCapture.CN:
                 text = "心月狐 · 看见你「%s」" % FaceCapture.CN[lab]
@@ -1793,11 +1955,27 @@ class PetWindow(QtWidgets.QWidget):
         btns = self._toolbar_buttons(W, H)
         self._btn_rects = btns
         for (key, label, x, y, w, h) in btns:
-            p.setPen(QPen(QColor(226, 183, 106, 120), 1.2)); p.setBrush(QColor(18, 12, 20, 215))
+            active = key == "mic" and self.voice_session
+            if active:
+                p.setPen(QPen(QColor(255, 120, 130, 220), 2.2)); p.setBrush(QColor(120, 22, 32, 235))
+            else:
+                p.setPen(QPen(QColor(226, 183, 106, 120), 1.2)); p.setBrush(QColor(18, 12, 20, 215))
             p.drawEllipse(QPoint(int(x + w / 2), int(y + h / 2)), int(w / 2), int(h / 2))
-            p.setPen(QColor(244, 220, 166))
+            p.setPen(QColor(255, 235, 220) if active else QColor(244, 220, 166))
             f = QFont("Segoe UI Emoji", 11); p.setFont(f)
             p.drawText(QRect(int(x), int(y), int(w), int(h)), Qt.AlignCenter, label)
+        # 语音会话：在麦克风旁显示「说完了，再点停」状态点
+        if self.voice_session:
+            f = QFont("Microsoft YaHei UI", 8); p.setFont(f)
+            hint = "语音中"
+            fm = QFontMetrics(f)
+            tw = fm.horizontalAdvance(hint) + 16
+            rx = W - 44 - tw - 8
+            ry = H / 2 - 110 + 8
+            p.setPen(QPen(QColor(255, 120, 130, 150), 1)); p.setBrush(QColor(40, 8, 14, 220))
+            p.drawRoundedRect(QRect(rx, ry, tw, 18), 9, 9)
+            p.setPen(QColor(255, 220, 220))
+            p.drawText(QRect(rx, ry, tw, 18), Qt.AlignCenter, hint)
 
     def _toolbar_buttons(self, W, H):
         labels = [("mic", "🎙"), ("chat", "💬"), ("voice", "🔊" if self.cfg.get("ttsEngine") != "off" else "🔇"),
@@ -1810,7 +1988,7 @@ class PetWindow(QtWidgets.QWidget):
 
     def _paint_mic(self, p, W, H):
         f = QFont("Microsoft YaHei UI", 9); p.setFont(f)
-        txt = "正在聆听… 再按一次结束"
+        txt = "正在聆听… 说完会自动回应" if self.voice_session else "正在聆听… 再按一次结束"
         fm = QFontMetrics(f)
         tw = fm.horizontalAdvance(txt) + 56
         rect = QRect(int(W / 2 - tw / 2), H - 74, tw, 28)
@@ -1832,7 +2010,7 @@ class PetWindow(QtWidgets.QWidget):
 
     # 重写 press 以优先响应工具栏
     def _hit_toolbar(self, pos):
-        if not (self.hovered or self.recording):
+        if not (self.hovered or self.recording or self.voice_session):
             return None
         for (key, label, x, y, w, h) in self._toolbar_buttons(self.width(), self.height()):
             if QRect(int(x), int(y), int(w), int(h)).contains(pos.toPoint()):
@@ -1940,7 +2118,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.pet = pet
         self.setWindowTitle("心月狐 · 设置")
         self.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
-        self.resize(440, 520)
+        self.resize(460, 760)
         self.setStyleSheet("""
             QDialog { background: #16101a; }
             QLabel { color: #d9d2c6; font-size: 12px; }
@@ -1982,6 +2160,15 @@ class SettingsDialog(QtWidgets.QDialog):
         l1.addWidget(self.lbl_volume, 2, 2)
         self.test_btn = QtWidgets.QPushButton("▶ 试听一句"); self.test_btn.setObjectName("ghost"); self.test_btn.clicked.connect(pet.test_voice)
         l1.addWidget(self.test_btn, 3, 0, 1, 2)
+        # 持续语音会话开关
+        self.voice_session_btn = QtWidgets.QPushButton("🎙 开始语音会话（持续聆听）")
+        self.voice_session_btn.setObjectName("ghost")
+        self.voice_session_btn.clicked.connect(self._toggle_voice_session_btn)
+        l1.addWidget(self.voice_session_btn, 4, 0, 1, 3)
+        self.voice_session_hint = QtWidgets.QLabel("开启后自动循环：聆听 → 回答 → 播报 → 再聆听；再点一次结束。")
+        self.voice_session_hint.setStyleSheet("color:#918779; font-size:11px;")
+        self.voice_session_hint.setWordWrap(True)
+        l1.addWidget(self.voice_session_hint, 5, 0, 1, 3)
         lay.addWidget(g1)
 
         g2 = QtWidgets.QGroupBox("DeepSeek API"); l2 = QtWidgets.QGridLayout(g2)
@@ -2046,6 +2233,19 @@ class SettingsDialog(QtWidgets.QDialog):
             patch["apiKey"] = key
         self.pet.apply_settings(patch)
         self.pet.set_face_enabled(patch["faceEnabled"])
+
+    def _toggle_voice_session_btn(self):
+        self.pet.toggle_voice_session()
+        self.sync_voice_session_ui()
+
+    def sync_voice_session_ui(self):
+        on = self.pet.voice_session
+        try:
+            self.voice_session_btn.setText("⏹ 结束语音会话" if on else "🎙 开始语音会话（持续聆听）")
+            self.voice_session_hint.setText("语音会话进行中：正在聆听/回答…（再点一次结束）" if on
+                                            else "开启后自动循环：聆听 → 回答 → 播报 → 再聆听；再点一次结束。")
+        except Exception:
+            pass
         self.state_lbl.setText("已配置 ✓" if self.pet.cfg.get("apiKey") else "未配置")
         self.key.clear()
         if self.pet.cfg.get("apiKey"):
