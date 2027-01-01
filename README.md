@@ -20,12 +20,16 @@
 # PySide6（界面）+ 多媒体
 python -m pip install --target app\pylib_qt PySide6-Essentials==6.12.1 PySide6-Addons==6.12.1 shiboken6==6.12.1
 
-# 语音依赖（edge-tts、sherpa-onnx、onnxruntime）
-python -m pip install --target app\voice\pylib edge-tts sherpa-onnx onnxruntime
+# 语音依赖（edge-tts、sherpa-onnx、onnxruntime）+ 摄像头/表情识别（opencv-python）
+python -m pip install --target app\voice\pylib edge-tts sherpa-onnx onnxruntime opencv-python
 
 # SenseVoice 语音识别模型（约 230MB，可选：装好才能用麦克风）
 python app_qt\setup_voice_model.py
 ```
+
+**面部捕捉模型**（可选，约 35MB；打包版已内置）：放到 `app/voice/models/` 下即可
+- `yunet/face_detection_yunet_2023mar.onnx`（OpenCV 官方人脸检测，约 230KB）
+- `ferplus/emotion-ferplus-8.onnx`（FER+ 表情识别，约 34MB）
 
 > 不想装在仓库目录？用环境变量指向你自己的位置即可：
 > `XINYUE_QT_LIB`（PySide6 目录）、`XINYUE_VOICE_PYLIB`（语音依赖目录）、`XINYUE_STT_MODEL_DIR`（模型目录）。
@@ -53,7 +57,8 @@ python app_qt\setup_voice_model.py
 | **右键** | 弹出菜单：对话 / 设置 / 语音开关 / 隐藏到托盘 / 退出。 |
 | **悬停右侧工具条** | 出现 🎙麦克风 · 💬对话 · 🔊语音 · ⚙设置 · ▫隐藏 一排按钮。 |
 | **🎙 麦克风按钮** | 按一下开始聆听（会实时显示红色聆听条与声波）→ 对着麦克风说话 → 静音 1.5 秒或按停下 → 自动识别成文字 → 自动回复并念出来。 |
-| **托盘图标** | 单击 = 显示/隐藏；双击 = 召唤；右键菜单含置顶、安静模式、设置、退出。 |
+| **托盘图标** | 单击 = 显示/隐藏；双击 = 召唤；右键菜单含置顶、安静模式、**面部捕捉**、设置、退出。 |
+| **😊 面部捕捉** | 打开后摄像头会定期识别你的表情（开心 / 难过 / 生气 / 惊讶 / 害怕 / 嫌弃 / 不屑 / 平静），心月狐会**主动说一句**并用语音念出来（有 API Key 时由 DeepSeek 生成，否则用内置台词）。工具条上的按钮可随时开关。 |
 | **全局快捷键 `Alt+Shift+X`** | 打开设置面板。 |
 
 > 透明区域不挡鼠标；气泡、按钮会拦截点击。首次启动时 Windows 可能询问「是否允许某程序使用麦克风」，请选**允许**。
@@ -86,6 +91,13 @@ python app_qt\setup_voice_model.py
 - 首次使用约 2 秒加载模型；最长录 15 秒、连续静音 1.4 秒自动结束。
 
 > 语音服务由桌宠自动拉起，无需手动启动。没有装语音依赖时，桌宠仍可正常文字对话，只是不出声、麦克风不可用。
+
+### 面部捕捉（看表情主动说话）
+- 开启方式：设置面板 →「面部捕捉（看表情主动说话）」勾选「开启面部捕捉」；或右键/托盘菜单勾选「面部捕捉」；或悬停工具条点 😊 按钮。
+- 识别：`FaceCapture` 用 OpenCV YuNet 人脸检测（失败回退 Haar 级联）+ **FER+ ONNX** 表情模型（8 类：neutral / happy / surprised / sad / angry / disgusted / fear / contempt），约 10fps 推理、帧间平滑 + 连续 3 帧一致才触发。摄像头画面**不会上传**，识别完就丢。
+- 互动：识别到表情后，心月狐会切换对应情绪动画，并在冷却后**主动说一句话**（有 API Key 走 DeepSeek 生成，无 Key 用内置台词），同时经 TTS 念出来。
+- 需要：摄像头（Windows 10/11 自带的就行）、`opencv-python`、`onnxruntime`，以及 `app/voice/models/yunet/face_detection_yunet_2023mar.onnx` 和 `app/voice/models/ferplus/emotion-ferplus-8.onnx` 两个模型（已随打包版内置）。
+- 隐私：摄像头只在勾选开启时使用；关闭后立即停止；设置里点「看看我现在什么表情」可临时识别一次。
 
 ---
 

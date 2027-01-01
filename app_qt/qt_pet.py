@@ -58,15 +58,33 @@ def _log_dir():
     return os.path.join(ROOT_DIR, "app", "logs")
 
 
-def _model_dirs():
+def _model_dirs(sub="sense-voice"):
     """模型查找顺序：环境变量 → 安装目录 → 用户目录。"""
     dirs = []
-    env = os.environ.get("XINYUE_STT_MODEL_DIR")
+    env = os.environ.get("XINYUE_STT_MODEL_DIR" if sub == "sense-voice" else "XINYUE_%s_MODEL_DIR" % sub.upper())
     if env:
         dirs.append(env)
-    dirs.append(os.path.join(VOICE_DIR, "models", "sense-voice"))
-    dirs.append(os.path.join(_writable_data_dir(), "models", "sense-voice"))
+    dirs.append(os.path.join(VOICE_DIR, "models", sub))
+    dirs.append(os.path.join(_writable_data_dir(), "models", sub))
     return dirs
+
+
+def _find_model_file(sub, filename):
+    for d in _model_dirs(sub):
+        p = os.path.join(d, filename)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+CV2_LIB = os.environ.get("XINYUE_CV2_LIB") or os.path.join(VOICE_DIR, "pylib")
+CV2_DIR = None
+if os.path.isdir(CV2_LIB) and CV2_LIB not in sys.path:
+    sys.path.insert(0, CV2_LIB)
+
+FACE_CAPTURE_DEFAULT = {
+    "faceEnabled": False, "faceAutoSpeak": True, "faceInterval": 25,
+}
 
 import base64
 import json
@@ -227,6 +245,7 @@ DEFAULT_CONFIG = {
     "apiKey": "", "baseUrl": "https://api.deepseek.com", "model": "deepseek-chat",
     "temperature": 0.85, "maxTokens": 360, "ttsEngine": "auto", "ttsRate": 1.0, "ttsVolume": 0.9,
     "filter": "moon", "alwaysOnTop": True, "autoGreet": True, "hotkey": "Alt+Shift+X", "petName": "心月狐",
+    "faceEnabled": False, "faceAutoSpeak": True, "faceInterval": 25,
 }
 
 
@@ -348,6 +367,228 @@ def post_deepseek(cfg, text, history):
         return {"ok": False, "error": friendly, "status": e.code}
     except Exception as e:
         return {"ok": False, "error": "网络请求失败：" + str(e)}
+
+
+# ---------- 面部捕捉（摄像头 → 表情 → 主动发言） ----------
+class FaceCapture:
+    """用本机摄像头识别人脸与表情（OpenCV YuNet + FER+ ONNX）。
+
+    结果通过 on_emotion(label, score, stable) 回调在 GUI 线程通知主程序。
+    表情标签：neutral / happy / surprised / sad / angry / disgusted / fear / contempt
+    """
+
+    LABELS = ["neutral", "happy", "surprised", "sad", "angry", "disgusted", "fear", "contempt"]
+    CN = {"neutral": "平静", "happy": "开心", "surprised": "惊讶", "sad": "难过",
+          "angry": "生气", "disgusted": "嫌弃", "fear": "害怕", "contempt": "不屑"}
+    MOOD = {"happy": "happy", "surprised": "playful", "sad": "sad", "angry": "angry",
+            "disgusted": "angry", "fear": "shy", "contempt": "cold", "neutral": "normal"}
+
+    def __init__(self, on_emotion=None):
+        self.on_emotion = on_emotion
+        self.cap = None
+        self.detector = None
+        self.session = None
+        self.running = False
+        self.thread = None
+        self.last_raw = "neutral"
+        self.last_score = 0.0
+        self.last_label = "neutral"
+        self.last_stable = 0.0
+        self._last_neutral = 0.0
+        self.frames = 0
+        self.input_frames = 0
+        self.hit_frames = 0
+        self._miss_streak = 0
+        self.detector_detect_haar = None
+        self.error = ""
+
+    # ---- 资源 ----
+    def available(self):
+        try:
+            import cv2  # noqa: F401
+            import onnxruntime  # noqa: F401
+            return True
+        except Exception as e:
+            self.error = "缺少识别依赖：%s" % e
+            return False
+
+    def _paths(self):
+        import cv2
+        det = _find_model_file("yunet", "face_detection_yunet_2023mar.onnx")
+        fer = _find_model_file("ferplus", "emotion-ferplus-8.onnx")
+        if det is None:
+            try:
+                det = os.path.join(os.path.dirname(cv2.__file__), "data", "face_detection_yunet_2023mar.onnx")
+                if not os.path.exists(det):
+                    det = None
+            except Exception:
+                det = None
+        return det, fer
+
+    def start(self):
+        if self.running:
+            return True
+        if not self.available():
+            return False
+        det, fer = self._paths()
+        if not fer:
+            self.error = "找不到表情模型 emotion-ferplus-8.onnx"
+            return False
+        try:
+            import cv2
+            if det:
+                self.detector = cv2.FaceDetectorYN.create(det, "", (320, 320), 0.6, 0.3, 5000)
+            else:
+                self.detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            import onnxruntime as ort
+            self.session = ort.InferenceSession(fer, providers=["CPUExecutionProvider"])
+            # Haar 兜底检测器
+            try:
+                self.detector_detect_haar = cv2.CascadeClassifier(
+                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml").detectMultiScale
+            except Exception:
+                self.detector_detect_haar = lambda g: []
+        except Exception as e:
+            self.error = "初始化模型失败：%s" % e
+            return False
+        self.running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+        return True
+
+    def stop(self):
+        self.running = False
+        try:
+            if self.cap is not None:
+                self.cap.release()
+        except Exception:
+            pass
+        self.cap = None
+
+    # ---- 识别主循环 ----
+    def _loop(self):
+        import cv2
+        import numpy as np
+        cap = None
+        try:
+            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(0)
+            self.cap = cap
+        except Exception as e:
+            self.error = "打开摄像头失败：%s" % e
+            self.running = False
+            return
+        smooth = np.zeros(8, dtype=np.float32)
+        scores = []
+        miss = 0
+        n = 0
+        while self.running:
+            try:
+                if cap is None:
+                    time.sleep(0.2)
+                    continue
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.05)
+                    continue
+                n += 1
+                self.input_frames += 1
+                if n % 3 == 0:  # 约 10fps 识别，降低占用
+                    self.frames += 1
+                    self._analyze_frame(frame, smooth, scores)
+                else:
+                    time.sleep(0.04)
+            except Exception as e:
+                self.error = "识别出错：%s" % e
+                time.sleep(0.2)
+        try:
+            cap.release()
+        except Exception:
+            pass
+
+    def _analyze_frame(self, frame, smooth, scores):
+        import cv2
+        import numpy as np
+        h0, w0 = frame.shape[:2]
+        # 缩小到 320 宽做检测（快）
+        sz = 320
+        small = cv2.resize(frame, (sz, sz))
+        faces = []
+        if hasattr(self.detector, "detect"):
+            try:
+                self.detector.setInputSize((sz, sz))
+                _, faces = self.detector.detect(small)
+            except Exception:
+                faces = None
+        if faces is None or len(faces) == 0:
+            # 回退： Haar 级联（对低对比/侧面更宽容）
+            try:
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                gray = cv2.equalizeHist(gray)
+                rects = self.detector_detect_haar(gray)
+                if len(rects) > 0:
+                    faces = np.array([[r[0], r[1], r[2], r[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] for r in rects], dtype=np.float32)
+            except Exception:
+                pass
+        if faces is None or len(faces) == 0:
+            self._miss_streak += 1
+            if self._miss_streak % 10 == 0:
+                log("face: no face detected yet (%d misses)" % self._miss_streak)
+            return
+        self._miss_streak = 0
+        self.hit_frames += 1
+        x, y, w, h = [float(v) for v in faces[0][:4]]
+        # 映射回原图，裁剪面部，做 FER+ 预处理（64x64 灰度，0~1）
+        sw = sz
+        sx, sy = w0 / sw, h0 / sz
+        fx0 = int(max(0, (x - 0.08 * w) * sx)); fy0 = int(max(0, (y - 0.10 * h) * sy))
+        fx1 = int(min(w0, (x + 1.08 * w) * sx)); fy1 = int(min(h0, (y + 1.12 * h) * sy))
+        if fx1 - fx0 < 20 or fy1 - fy0 < 20:
+            return
+        crop = frame[fy0:fy1, fx0:fx1]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        face = cv2.resize(gray, (64, 64)).astype(np.float32) / 255.0
+        out = self.session.run(None, {"Input3": face.reshape(1, 1, 64, 64)})[0][0]
+        e = np.exp(out - out.max())
+        probs = e / e.sum()
+        # 帧间平滑（0.6 旧 + 0.4 新）
+        if smooth.any():
+            smooth = smooth * 0.6 + probs.astype(np.float32) * 0.4
+        else:
+            smooth = probs.astype(np.float32)
+        idx = int(np.argmax(smooth))
+        label = self.LABELS[idx]
+        score = float(smooth[idx])
+        conf_ok = score >= 0.5
+        scores.append((label, score, conf_ok))
+        if len(scores) > 3:
+            scores.pop(0)
+        # 连续 3 帧一致才发通知（防抖）；高分中性也允许，避免沉默过久
+        if len(scores) >= 3:
+            labels = [s[0] for s in scores[-3:]]
+            if len(set(labels)) == 1 and all(s[2] for s in scores[-3:]):
+                self.last_raw = label
+                self.last_score = score
+                if label != self.last_label or time.time() - self.last_stable > 8:
+                    self.last_label = label
+                    self.last_stable = time.time()
+                    if label != "neutral" or time.time() - self._last_neutral > 10:
+                        if label == "neutral":
+                            self._last_neutral = time.time()
+                        if self.on_emotion:
+                            self.on_emotion(label, score, True)
+        else:
+            # 高置信度中性表情也放行（阈值 0.6）便于演示
+            if label == "neutral" and score >= 0.6:
+                now = time.time()
+                if now - getattr(self, "_last_neutral", 0) > 8:
+                    self._last_neutral = now
+                    self.last_label = "neutral"
+                    self.last_score = score
+                    self.last_stable = now
+                    if self.on_emotion:
+                        self.on_emotion(label, score, True)
 
 
 # ---------- 语音服务 ----------
@@ -721,6 +962,16 @@ class PetWindow(QtWidgets.QWidget):
         self.mic_level = 0.0
         self.recent_bubble_text = ""
         self._pend_drag_local = None
+        # 面部捕捉状态
+        self.face = None
+        self.face_label = ""
+        self.face_last_speak = 0.0
+        self.face_last_auto_label = ""
+        self.face_auto_timer = QTimer(self); self.face_auto_timer.setSingleShot(True)
+        self.face_auto_timer.timeout.connect(self._auto_speak_request)
+        self.face_auto_busy = False
+        self._face_last_valid_label = ""
+        self._face_spoke_once = False
 
         # 窗口属性
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -762,7 +1013,108 @@ class PetWindow(QtWidgets.QWidget):
         if self.cfg.get("autoGreet", True):
             self.greet_timer.start(1200)
 
+        # 若此前开启过面部捕捉，启动时自动恢复（OCR 失败不打扰）
+        if self.cfg.get("faceEnabled"):
+            QTimer.singleShot(1500, lambda: self.set_face_enabled(True))
+
         log("PetWindow created", self.geometry())
+
+    # ---------- 面部捕捉 ----------
+    def _on_face_emotion(self, label, score, stable):
+        """工作线程回调（FaceCapture 线程）→ 交给 GUI 线程处理。"""
+        QTimer.singleShot(0, self, lambda: self._face_emotion_ui(label, score, stable))
+
+    def _face_emotion_ui(self, label, score, stable):
+        log("face emotion:", label, round(score, 2))
+        self.face_label = label
+        # 高兴 → 欢快，惊讶/难过 → 低落/关切
+        if label in ("happy", "surprised"):
+            self.set_mood("happy" if label == "happy" else "playful")
+        elif label == "sad":
+            self.set_mood("sad")
+        elif label in ("angry", "disgusted"):
+            self.set_mood("angry")
+        elif label == "fear":
+            self.set_mood("shy")
+        elif label == "contempt":
+            self.set_mood("cold")
+        else:
+            self.set_mood("normal")
+        # 主动发言（带冷却）：识别到与上一次不同的表情，或超过冷却间隔
+        now = time.time()
+        if self.cfg.get("faceAutoSpeak", True) and not self.busy and not self.recording:
+            changed = label != getattr(self, "_face_last_valid_label", "")
+            if (changed or now - self.face_last_speak > max(8, int(self.cfg.get("faceInterval", 25)))) \
+                    and now - self.face_last_speak > 8:
+                self.face_last_speak = now
+                self.face_last_auto_label = label
+                self._face_last_valid_label = label
+                # 稍等一下，避免抢话
+                self.face_auto_timer.start(1200)
+
+    def _auto_speak_request(self):
+        if self.cfg.get("faceEnabled") and self.cfg.get("faceAutoSpeak", True):
+            self.face_auto_busy = True
+            self.auto_speak(self.face_label or "neutral")
+
+    def _build_face_prompt(self, label):
+        cn = FaceCapture.CN.get(label, label)
+        return ("（系统提示：你看到旅人的表情现在是「%s」。请以心月狐的身份，顺着这个表情自然地主动说一句关心、调侃或陪伴的话。"
+                "要求：不超过 25 个字，直接说话，不要解释你在看摄像头。）") % cn
+
+    def auto_speak(self, label):
+        """根据摄像头识别到的表情，主动说一句（本地模板或 DeepSeek）。"""
+        if self.busy:
+            self.face_auto_busy = False
+            return
+        cn = FaceCapture.CN.get(label, label)
+        lines = {
+            "happy": ("你笑得真好看。", "心情这么好，要不要跟我说说？", "瞧你乐的……把这份开心分我一点。"),
+            "sad": ("怎么闷闷不乐的？过来，我陪你待一会儿。", "旅人，你的眉头皱起来了。有心事就说给我听。"),
+            "angry": ("别气了。若是有人惹你，告诉我，我替你记着。", "气大伤身，先深吸一口气。"),
+            "surprised": ("哦？是看到了什么不得了的事么？", "你这惊讶的样子，倒让我好奇了。"),
+            "disgusted": ("这一脸嫌弃……是我刚才说错什么了？", "喂，别用那种眼神看我。"),
+            "fear": ("别怕，我在呢。", "看你有点紧张，要喝口水压压惊么？"),
+            "contempt": ("啧，又是这副不屑的神情。", "怎么，看不上我刚才的话？"),
+            "neutral": ("发什么呆呢？要不要和我说说话？", "嗯？在忙么？累了就歇一歇。"),
+        }
+        chosen = random.choice(lines.get(label, lines["neutral"]))
+        # 有 Key 时用 DeepSeek 生成更自然的一句；失败或没 Key 用本地模板
+        if self.cfg.get("apiKey") and not self.busy:
+            self.busy = True
+            self.set_state("thinking"); self.set_mood(FaceCapture.MOOD.get(label, "normal"))
+            self._show_bubble("……", hold=False)
+
+            def worker():
+                try:
+                    r = post_deepseek(self.cfg, self._build_face_prompt(label), [])
+                    res = r if r and r.get("ok") else {"ok": False}
+                except Exception:
+                    res = {"ok": False}
+                QTimer.singleShot(0, self, lambda: self._finish_auto_speak(label, chosen, res))
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            self._finish_auto_speak(label, chosen, None)
+
+    def _finish_auto_speak(self, label, fallback, res):
+        self.busy = False
+        self.face_auto_busy = False
+        text = None
+        mood = FaceCapture.MOOD.get(label, "normal")
+        if res and res.get("ok") and res.get("text"):
+            txt, emo = self.persona.parse_reply(res["text"])
+            if txt:
+                text, mood = txt, emo
+        if not text:
+            text = fallback
+        self.set_state("idle"); self.set_mood(mood)
+        self._show_bubble(text)
+        log("auto_speak:", label, "->", text[:30], "tts:", self.cfg.get("ttsEngine"))
+        if self.cfg.get("ttsEngine") == "off":
+            return
+        if not self.voice.tts_alive():
+            self.voice.start_tts()
+        self.speak_reply(text, mood)
 
     # ---------- 窗口位置 ----------
     def _place_window(self):
@@ -814,6 +1166,8 @@ class PetWindow(QtWidgets.QWidget):
         self.a_top.triggered.connect(self._toggle_top); menu.addAction(self.a_top)
         self.a_mute = QAction("安静模式（关闭语音）", self); self.a_mute.setCheckable(True); self.a_mute.setChecked(self.cfg.get("ttsEngine") == "off")
         self.a_mute.triggered.connect(self._toggle_mute_menu); menu.addAction(self.a_mute)
+        self.a_face = QAction("面部捕捉（看表情说话）", self); self.a_face.setCheckable(True); self.a_face.setChecked(bool(self.cfg.get("faceEnabled")))
+        self.a_face.triggered.connect(self.set_face_enabled); menu.addAction(self.a_face)
         menu.addSeparator()
         a_set = QAction("设置…", self); a_set.triggered.connect(self.open_settings); menu.addAction(a_set)
         menu.addSeparator()
@@ -855,14 +1209,46 @@ class PetWindow(QtWidgets.QWidget):
         if checked:
             self.stop_audio()
 
+    def set_face_enabled(self, checked=False):
+        self.set_face_enabled_internal(bool(checked))
+
+    def set_face_enabled_internal(self, enabled):
+        # 真正的启停入口（set_face_enabled 调到这里）
+        if bool(self.cfg.get("faceEnabled")) == enabled and (self.face is not None and self.face.running) == enabled:
+            return
+        self.cfg["faceEnabled"] = enabled
+        save_config(self.cfg)
+        if enabled:
+            if self.face is None:
+                self.face = FaceCapture(on_emotion=self._on_face_emotion)
+            if not self.face.start():
+                msg = "摄像头启动失败：" + (self.face.error or "未知原因")
+                log(msg)
+                self._show_bubble(msg)
+                self.cfg["faceEnabled"] = False
+                save_config(self.cfg)
+                return
+            log("face capture started")
+            self._show_bubble("嗯？摄像头亮了……让我看看你的脸。")
+        else:
+            if self.face is not None:
+                self.face.stop()
+            log("face capture stopped")
+        if self.tray and hasattr(self, "a_face"):
+            self.a_face.setChecked(bool(self.cfg.get("faceEnabled")))
+
     def _quit(self, reason="?"):
-        import traceback
-        try:
-            log("QUIT reason=%s stack=%s" % (reason, " | ".join(x.strip() for x in traceback.format_stack()[-4:-1])))
-        except Exception:
-            pass
         self._quitting = True
         log("quit requested")
+        try:
+            if self.face is not None:
+                self.face.stop()
+        except Exception:
+            pass
+        try:
+            self.face_auto_timer.stop()
+        except Exception:
+            pass
         save_config(self.cfg)
         self.voice.stop_all()
         QtWidgets.QApplication.quit()
@@ -1260,11 +1646,24 @@ class PetWindow(QtWidgets.QWidget):
         save_config({k: v for k, v in self.cfg.items() if not k.startswith("_")})
         self.art.filter = self.cfg.get("filter") or "moon"
         self.music_out.setVolume(float(self.cfg.get("ttsVolume", 0.9)))
+        if self.tray and hasattr(self, "a_face"):
+            self.a_face.setChecked(bool(self.cfg.get("faceEnabled")))
 
     def test_voice(self):
         if not self.voice.tts_alive():
             self.voice.start_tts()
         self.speak_reply("旅人，愿今夜月色如常，你也安好。", "normal")
+
+    def face_now_test(self):
+        """设置里的“看看我现在什么表情”：识别一次并立即说一句。"""
+        if self.face is None:
+            self.face = FaceCapture(on_emotion=self._on_face_emotion)
+        if not self.face.running:
+            if not self.face.start():
+                self._show_bubble("摄像头启动失败：" + (self.face.error or "未知原因"))
+                return
+        self._show_bubble("让我看看你的脸……", hold=False)
+        QTimer.singleShot(2500, self, lambda: self.auto_speak(self.face_label or "neutral"))
 
     # ---------- 绘制 ----------
     def paintEvent(self, ev):
@@ -1291,6 +1690,10 @@ class PetWindow(QtWidgets.QWidget):
         text = labels.get(self.state, "心月狐")
         if self.state == "idle" and self.mood in mood_l:
             text = mood_l[self.mood]
+        if self.state == "idle" and self.cfg.get("faceEnabled"):
+            lab = self.face_label
+            if lab and lab in FaceCapture.CN:
+                text = "心月狐 · 看见你「%s」" % FaceCapture.CN[lab]
         f = QFont("Microsoft YaHei UI", 8); p.setFont(f)
         fm = QFontMetrics(f)
         tw = fm.horizontalAdvance(text)
@@ -1354,11 +1757,12 @@ class PetWindow(QtWidgets.QWidget):
             p.drawText(QRect(int(x), int(y), int(w), int(h)), Qt.AlignCenter, label)
 
     def _toolbar_buttons(self, W, H):
-        labels = [("mic", "🎙"), ("chat", "💬"), ("voice", "🔊" if self.cfg.get("ttsEngine") != "off" else "🔇"), ("settings", "⚙"), ("hide", "▫")]
-        x = W - 44; y = H / 2 - 90
+        labels = [("mic", "🎙"), ("chat", "💬"), ("voice", "🔊" if self.cfg.get("ttsEngine") != "off" else "🔇"),
+                  ("face", "😊" if self.cfg.get("faceEnabled") else "🙈"), ("settings", "⚙"), ("hide", "▫")]
+        x = W - 44; y = H / 2 - 110
         out = []
         for k, lb in labels:
-            out.append((k, lb, x, y, 32, 32)); y += 38
+            out.append((k, lb, x, y, 32, 32)); y += 36
         return out
 
     def _paint_mic(self, p, W, H):
@@ -1401,6 +1805,7 @@ def _pet_mouse_press(self, e):
             if key == "mic": self.toggle_mic()
             elif key == "chat": self.open_chat()
             elif key == "voice": self._toggle_voice()
+            elif key == "face": self.set_face_enabled(not self.cfg.get("faceEnabled"))
             elif key == "settings": self.open_settings()
             elif key == "hide": self._hide_to_tray()
             e.accept(); return
@@ -1559,6 +1964,21 @@ class SettingsDialog(QtWidgets.QDialog):
         l3.addWidget(self.top, 1, 0)
         lay.addWidget(g3)
 
+        g4 = QtWidgets.QGroupBox("面部捕捉（看表情主动说话）"); l4 = QtWidgets.QGridLayout(g4)
+        self.face_on = QtWidgets.QCheckBox("开启面部捕捉（使用摄像头）"); self.face_on.setChecked(bool(pet.cfg.get("faceEnabled")))
+        l4.addWidget(self.face_on, 0, 0, 1, 2)
+        self.face_speak = QtWidgets.QCheckBox("识别到表情时主动说话"); self.face_speak.setChecked(bool(pet.cfg.get("faceAutoSpeak", True)))
+        l4.addWidget(self.face_speak, 1, 0, 1, 2)
+        self.face_interval = QtWidgets.QSlider(Qt.Horizontal); self.face_interval.setRange(10, 120); self.face_interval.setValue(int(pet.cfg.get("faceInterval", 25)))
+        l4.addWidget(QtWidgets.QLabel("发言冷却"), 2, 0); l4.addWidget(self.face_interval, 2, 1)
+        self.lbl_face_interval = QtWidgets.QLabel("%d 秒" % self.face_interval.value())
+        self.face_interval.valueChanged.connect(lambda v: self.lbl_face_interval.setText("%d 秒" % v))
+        l4.addWidget(self.lbl_face_interval, 2, 2)
+        self.face_test = QtWidgets.QPushButton("👁 看看我现在什么表情"); self.face_test.setObjectName("ghost")
+        self.face_test.clicked.connect(pet.face_now_test)
+        l4.addWidget(self.face_test, 3, 0, 1, 2)
+        lay.addWidget(g4)
+
         btns = QtWidgets.QHBoxLayout()
         save = QtWidgets.QPushButton("保存"); save.clicked.connect(self.save)
         close = QtWidgets.QPushButton("关闭"); close.setObjectName("ghost"); close.clicked.connect(self.close)
@@ -1574,11 +1994,15 @@ class SettingsDialog(QtWidgets.QDialog):
             "baseUrl": self.base.text().strip() or "https://api.deepseek.com",
             "filter": ["none", "moon", "crimson", "mist", "gold", "night"][max(0, self.filter.currentIndex())],
             "alwaysOnTop": self.top.isChecked(),
+            "faceEnabled": self.face_on.isChecked(),
+            "faceAutoSpeak": self.face_speak.isChecked(),
+            "faceInterval": self.face_interval.value(),
         }
         key = self.key.text().strip()
         if key:
             patch["apiKey"] = key
         self.pet.apply_settings(patch)
+        self.pet.set_face_enabled(patch["faceEnabled"])
         self.state_lbl.setText("已配置 ✓" if self.pet.cfg.get("apiKey") else "未配置")
         self.key.clear()
         if self.pet.cfg.get("apiKey"):
