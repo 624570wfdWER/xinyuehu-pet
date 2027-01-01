@@ -91,6 +91,7 @@ import json
 import math
 import random
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -400,6 +401,7 @@ class FaceCapture:
         self.hit_frames = 0
         self._miss_streak = 0
         self.detector_detect_haar = None
+        self._tmp_dir = None
         self.error = ""
 
     # ---- 资源 ----
@@ -423,7 +425,35 @@ class FaceCapture:
                     det = None
             except Exception:
                 det = None
+        if det is None:
+            try:  # 内置在 OpenCV 包里的数据目录（如果安装器复制过）
+                det = os.path.join(CV2_LIB, "cv2", "data", "face_detection_yunet_2023mar.onnx")
+                if not os.path.exists(det):
+                    det = None
+            except Exception:
+                det = None
         return det, fer
+
+    def _ascii_copy(self, src, tag):
+        """把模型复制到一个纯 ASCII 路径（Windows 下 OpenCV 无法打开中文路径的 ONNX）。"""
+        try:
+            src_bytes = os.fsencode(src) if isinstance(src, str) else src
+            # 纯 ASCII 且不含空格 → 直接返回原路径
+            if all(32 < b < 127 for b in src_bytes) and " " not in src:
+                return src
+        except Exception:
+            pass
+        try:
+            if not self._tmp_dir:
+                self._tmp_dir = os.path.join(tempfile.gettempdir(), "XinyuehuPet-face-%s" % os.getpid())
+            os.makedirs(self._tmp_dir, exist_ok=True)
+            dst = os.path.join(self._tmp_dir, tag + "_" + os.path.basename(src))
+            if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
+                with open(src, "rb") as fin, open(dst, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            return dst
+        except Exception:
+            return src
 
     def start(self):
         if self.running:
@@ -432,16 +462,22 @@ class FaceCapture:
             return False
         det, fer = self._paths()
         if not fer:
-            self.error = "找不到表情模型 emotion-ferplus-8.onnx"
+            self.error = "找不到表情模型 emotion-ferplus-8.onnx（安装可能不完整，请重新安装）"
             return False
+        if det is None:
+            log("face: YuNet model missing, falling back to Haar cascade")
         try:
             import cv2
             if det:
-                self.detector = cv2.FaceDetectorYN.create(det, "", (320, 320), 0.6, 0.3, 5000)
+                # OpenCV 的 FaceDetectorYN 在 Windows 上无法读取含中文/空格的路径，
+                # 统一复制到纯 ASCII 临时文件再加载（安装目录可能是中文路径）。
+                det_path = self._ascii_copy(det, "yunet")
+                self.detector = cv2.FaceDetectorYN.create(det_path, "", (320, 320), 0.6, 0.3, 5000)
             else:
                 self.detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
             import onnxruntime as ort
-            self.session = ort.InferenceSession(fer, providers=["CPUExecutionProvider"])
+            fer_path = self._ascii_copy(fer, "ferplus")
+            self.session = ort.InferenceSession(fer_path, providers=["CPUExecutionProvider"])
             # Haar 兜底检测器
             try:
                 self.detector_detect_haar = cv2.CascadeClassifier(
@@ -450,6 +486,7 @@ class FaceCapture:
                 self.detector_detect_haar = lambda g: []
         except Exception as e:
             self.error = "初始化模型失败：%s" % e
+            log("face init failed:", e, "| det:", det, "| fer:", fer)
             return False
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -464,6 +501,12 @@ class FaceCapture:
         except Exception:
             pass
         self.cap = None
+        try:
+            if self._tmp_dir and os.path.isdir(self._tmp_dir):
+                shutil.rmtree(self._tmp_dir, ignore_errors=True)
+                self._tmp_dir = None
+        except Exception:
+            pass
 
     # ---- 识别主循环 ----
     def _loop(self):
