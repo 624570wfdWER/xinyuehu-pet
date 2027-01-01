@@ -248,6 +248,7 @@ DEFAULT_CONFIG = {
     "temperature": 0.85, "maxTokens": 360, "ttsEngine": "auto", "ttsRate": 1.0, "ttsVolume": 0.9,
     "filter": "moon", "alwaysOnTop": True, "autoGreet": True, "hotkey": "Alt+Shift+X", "petName": "心月狐",
     "faceEnabled": False, "faceAutoSpeak": True, "faceInterval": 25,
+    "awareEnabled": False, "awareInterval": 60, "awareChangeTrigger": True, "awareScreen": True,
 }
 
 
@@ -367,6 +368,65 @@ def post_deepseek(cfg, text, history):
             msg = str(e.code)
         friendly = {401: "API Key 无效或已过期，请在设置里检查。", 402: "DeepSeek 账户余额不足，请充值后再试。", 429: "请求太频繁了，稍等片刻再问吧。"}.get(e.code, "接口返回错误：" + msg)
         return {"ok": False, "error": friendly, "status": e.code}
+    except Exception as e:
+        return {"ok": False, "error": "网络请求失败：" + str(e)}
+
+
+def post_deepseek_vision(cfg, text, image_b64, history):
+    """带图的多模态请求（OpenAI 兼容格式）。模型或端点不支持图片时，自动退回纯文本。"""
+    base = str(cfg.get("baseUrl") or "https://api.deepseek.com").rstrip("/")
+    url = base + "/chat/completions"
+    sys_prompt = cfg.get("_persona_prompt") or ""
+    sys_prompt += ("\n请在回答最后另起一行附上情绪标签 JSON（从 normal/happy/playful/shy/sad/sleepy/angry/cold/thinking 中选一个），"
+                   "格式：{\"emotion\":\"normal\"}")
+    msgs = [{"role": "system", "content": sys_prompt}]
+    for h in (history or [])[-6:]:
+        if h and h.get("text", "").strip():
+            msgs.append({"role": "user" if h.get("role") == "user" else "assistant", "content": h["text"][:800]})
+    user_content = text[:1500]
+    if image_b64:
+        user_content = [
+            {"type": "text", "text": text[:1500]},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}},
+        ]
+    msgs.append({"role": "user", "content": user_content})
+    body = {
+        "model": cfg.get("model") or "deepseek-chat",
+        "messages": msgs,
+        "temperature": float(cfg.get("temperature") or 0.85),
+        "max_tokens": min(500, max(80, int(cfg.get("maxTokens") or 360))),
+        "stream": False,
+    }
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + cfg["apiKey"], "Accept": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            raw = r.read().decode("utf-8")
+            j = json.loads(raw)
+            content = j["choices"][0]["message"]["content"]
+            return {"ok": True, "text": content}
+    except urllib.error.HTTPError as e:
+        # 有些模型/端点不支持图片 → 去掉图片重试一次
+        if e.code in (400, 415, 422) and image_b64:
+            log("vision request rejected (%s), retry text-only" % e.code)
+            try:
+                body["messages"][-1]["content"] = text[:1500]
+                req2 = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={
+                    "Content-Type": "application/json", "Authorization": "Bearer " + cfg["apiKey"], "Accept": "application/json",
+                })
+                with urllib.request.urlopen(req2, timeout=60) as r2:
+                    j = json.loads(r2.read().decode("utf-8"))
+                    return {"ok": True, "text": j["choices"][0]["message"]["content"]}
+            except Exception:
+                pass
+        try:
+            j = json.loads(e.read().decode("utf-8"))
+            msg = j.get("error", {}).get("message", "") or str(e.code)
+        except Exception:
+            msg = str(e.code)
+        return {"ok": False, "error": "接口返回错误：" + msg, "status": e.code}
     except Exception as e:
         return {"ok": False, "error": "网络请求失败：" + str(e)}
 
@@ -990,6 +1050,9 @@ class PetWindow(QtWidgets.QWidget):
         self.busy = False
         self.last_reply = ""
         self.last_emotion = "normal"
+        self.last_user_text = ""
+        self.face_score = 0.0
+        self.face_motion = ""
         self.drag_origin = None
         self.press_pos = None
         self.dragging = False
@@ -1022,6 +1085,11 @@ class PetWindow(QtWidgets.QWidget):
         self.face_auto_busy = False
         self._face_last_valid_label = ""
         self._face_spoke_once = False
+        # 情境感知（屏幕/声音/表情/动作/活跃度 → 主动建议）
+        self.aware = None
+        self.aware_timer = QTimer(self); self.aware_timer.timeout.connect(self._aware_tick); self.aware_timer.setInterval(1000)
+        self.aware_state = {}
+        self.aware_advice_busy = False
 
         # 窗口属性
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -1067,7 +1135,186 @@ class PetWindow(QtWidgets.QWidget):
         if self.cfg.get("faceEnabled"):
             QTimer.singleShot(1500, lambda: self.set_face_enabled(True))
 
+        # 情境感知：仅当用户之前主动开启过才恢复（默认关闭）
+        if self.cfg.get("awareEnabled"):
+            QTimer.singleShot(2000, lambda: self.set_aware_enabled(True))
+
         log("PetWindow created", self.geometry())
+
+    # ---------- 情境感知 ----------
+    def set_aware_enabled(self, enabled=False):
+        enabled = bool(enabled)
+        if bool(self.cfg.get("awareEnabled")) == enabled and bool(self.aware and self.aware.enabled) == enabled:
+            return
+        self.cfg["awareEnabled"] = enabled
+        save_config(self.cfg)
+        if enabled:
+            try:
+                import awareness as _aw
+            except Exception as e:
+                log("aware import failed:", e)
+                self._show_bubble("情境感知模块载入失败：%s" % e)
+                self.cfg["awareEnabled"] = False
+                save_config(self.cfg)
+                return
+            if self.aware is None:
+                self.aware = _aw.Awareness(on_advice=self._on_aware_advice, on_state=self._aware_state_update)
+            self.aware.interval = float(self.cfg.get("awareInterval", 60) or 60)
+            self.aware.change_trigger = bool(self.cfg.get("awareChangeTrigger", True))
+            self.aware.screen_enabled = bool(self.cfg.get("awareScreen", True))
+            self.aware.start(self.aware_timer)
+            self.aware_timer.start()
+            log("awareness started")
+            self._show_bubble("情境感知开了。我会偶尔留意你的屏幕和状态，给点小建议。")
+        else:
+            if self.aware is not None:
+                self.aware.stop()
+            self.aware_timer.stop()
+            log("awareness stopped")
+        if self.tray and hasattr(self, "a_aware"):
+            self.a_aware.setChecked(bool(self.cfg.get("awareEnabled")))
+        dlg = getattr(self, "settings_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.sync_aware_ui()
+            except Exception:
+                pass
+
+    def _aware_tick(self):
+        try:
+            if self.aware is None or not self.aware.enabled:
+                return
+            self.aware.face_label = self.face_label or ""
+            self.aware.face_score = getattr(self, "face_score", 0.0)
+            self.aware.face_motion = getattr(self, "face_motion", "")
+            self.aware.last_speech = (self.last_user_text or "")[-60:] if hasattr(self, "last_user_text") else ""
+            # 声音：录音时用实时电平，否则 0
+            try:
+                self.aware.voice.sample(getattr(self, "mic_level", 0.0) if self.recording else 0.0)
+            except Exception:
+                pass
+            self.aware.tick()
+        except Exception as e:
+            log("aware tick err:", e)
+
+    def _aware_state_update(self, st):
+        self.aware_state = st or {}
+        self.update()
+
+    def _on_aware_advice(self, snap, reason):
+        """情境感知触发：生成一条主动建议（DeepSeek 看图/看描述），并说出来。"""
+        if reason != "manual" and (self.busy or self.recording or self.voice_session or self.aware_advice_busy):
+            if self.aware is not None:
+                self.aware.advice_done()
+            return
+        if self.busy or self.recording or self.aware_advice_busy:
+            # 手动触发但正忙：不打断，稍后再来
+            if self.aware is not None:
+                self.aware.advice_done()
+            return
+        self.aware_advice_busy = True
+        self._aware_advice(snap, reason)
+
+    def _aware_advice(self, snap, reason):
+        desc = snap.describe()
+        log("aware advice trigger:", reason, "|", desc[:100])
+        # 有 API Key：把当前快照（+ 屏幕缩略图）交给 DeepSeek，请它以心月狐的口吻给一句建议
+        if self.cfg.get("apiKey"):
+            img_b64 = None
+            if self.cfg.get("awareScreen", True) and self.aware is not None and self.aware._last_img is not None:
+                try:
+                    from awareness import ScreenFeatureExtractor
+                    png = ScreenFeatureExtractor.to_png_bytes(self.aware._last_img, max_w=960)
+                    if png:
+                        import base64 as _b64
+                        img_b64 = _b64.b64encode(png).decode()
+                except Exception:
+                    img_b64 = None
+            self.busy = True
+            self.set_state("thinking"); self.set_mood("thinking")
+
+            def worker():
+                try:
+                    res = post_deepseek_vision(self.cfg, self._aware_prompt(snap, reason), img_b64, [])
+                except Exception as e:
+                    res = {"ok": False, "error": str(e)}
+                QTimer.singleShot(0, self, lambda: self._finish_aware_advice(snap, reason, res))
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            self._finish_aware_advice(snap, reason, None)
+
+    def _aware_prompt(self, snap, reason):
+        desc = snap.describe()
+        extra = "画面刚刚有明显变化。" if reason == "change" else ""
+        return (
+            "（系统提示：你在帮对方看顾桌面。当前情境：%s。%s"
+            "请以《鸣潮》心月狐的身份，结合你看到/知道的当下情况，自然地主动给他一句很短的关心或建议，"
+            "不超过 25 个字；不要解释你在看屏幕或摄像头，不要说被监控之类的话。直接说话即可。"
+            "如果画面是游戏，可以顺手点评或提醒；如果对方很久没动，可以关心一句。）"
+        ) % (desc or "暂无更多信息", extra)
+
+    def aware_now_test(self):
+        """设置里的测试按钮：马上看一次当前情境并说一句。"""
+        if self.aware is None or not self.aware.enabled:
+            self.set_aware_enabled(True)
+        if self.aware is None or not self.aware.enabled:
+            return
+        try:
+            self.aware.tick()
+        except Exception:
+            pass
+        snap = self.aware.snapshot
+        self._aware_advice(snap, "manual")
+
+    def _sync_aware_dialog(self):
+        dlg = getattr(self, "settings_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.sync_aware_ui()
+            except Exception:
+                pass
+
+    def _finish_aware_advice(self, snap, reason, res):
+        self.busy = False
+        self.aware_advice_busy = False
+        if self.aware is not None:
+            self.aware.advice_done()
+        text = None
+        mood = "normal"
+        if res and res.get("ok") and res.get("text"):
+            txt, emo = self.persona.parse_reply(res["text"])
+            if txt:
+                text, mood = txt[:80], emo
+        if not text:
+            text, mood = self._aware_local_advice(snap)
+        self.set_state("idle"); self.set_mood(mood)
+        self._show_bubble(text)
+        if self.cfg.get("ttsEngine") != "off":
+            self.speak_reply(text, mood)
+        log("aware advice:", text[:40])
+
+    def _aware_local_advice(self, snap):
+        """没 Key 时的本地兜底建议。"""
+        mins = snap.scene_minutes
+        proc = (snap.window or {}).get("process", "") if isinstance(snap.window, dict) else ""
+        title = (snap.window or {}).get("title", "") if isinstance(snap.window, dict) else ""
+        gamey = any(k in (title + " " + proc).lower() for k in (
+            "steam", "game", "wuthering", "鸣潮", "原神", "崩坏", "valorant", "lol", "league",
+            "cs", "pubg", "minecraft", "fortnite", "genshin", "dota", "apex", "overwatch"))
+        if mins >= 90:
+            return ("已经盯着屏幕一个半小时多了。起来走两步，喝口水，我等你回来。", "sleepy")
+        if mins >= 45:
+            return ("都坐了快一个钟头了，歇歇眼睛吧，别把自己熬干了。", "sleepy")
+        if snap.activity and snap.activity.get("idle", 0) > 300:
+            return ("这半天没见你动一下……是睡着了，还是睡着了？", "playful")
+        if snap.face in ("sad", "fear", "angry"):
+            return ("看你脸色不太对。有什么烦的，说给我听听？", "sad")
+        if snap.face == "happy":
+            return ("心情不错嘛。这份好心情，可别藏着。", "happy")
+        if gamey:
+            return ("玩得正起劲呢……别熬太晚，眼睛要紧。", "normal")
+        return ("忙了这么久，也歇一歇吧。", "normal")
+
 
     # ---------- 面部捕捉 ----------
     def _on_face_emotion(self, label, score, stable):
@@ -1077,6 +1324,7 @@ class PetWindow(QtWidgets.QWidget):
     def _face_emotion_ui(self, label, score, stable):
         log("face emotion:", label, round(score, 2))
         self.face_label = label
+        self.face_score = float(score or 0.0)
         # 高兴 → 欢快，惊讶/难过 → 低落/关切
         if label in ("happy", "surprised"):
             self.set_mood("happy" if label == "happy" else "playful")
@@ -1220,6 +1468,8 @@ class PetWindow(QtWidgets.QWidget):
         self.a_face.triggered.connect(self.set_face_enabled); menu.addAction(self.a_face)
         self.a_voice = QAction("语音会话（持续聆听）", self); self.a_voice.setCheckable(True); self.a_voice.setChecked(False)
         self.a_voice.triggered.connect(self._toggle_voice_session_action); menu.addAction(self.a_voice)
+        self.a_aware = QAction("情境感知（看屏幕/状态给建议）", self); self.a_aware.setCheckable(True); self.a_aware.setChecked(bool(self.cfg.get("awareEnabled")))
+        self.a_aware.triggered.connect(self.set_aware_enabled); menu.addAction(self.a_aware)
         self.menu_voice = menu  # 用于 contextMenuEvent 同步勾选态
         menu.addSeparator()
         a_set = QAction("设置…", self); a_set.triggered.connect(self.open_settings); menu.addAction(a_set)
@@ -1309,6 +1559,12 @@ class PetWindow(QtWidgets.QWidget):
             self.face_auto_timer.stop()
         except Exception:
             pass
+        try:
+            if self.aware is not None:
+                self.aware.stop()
+            self.aware_timer.stop()
+        except Exception:
+            pass
         save_config(self.cfg)
         self.voice.stop_all()
         QtWidgets.QApplication.quit()
@@ -1391,6 +1647,8 @@ class PetWindow(QtWidgets.QWidget):
         a_mute.triggered.connect(self._toggle_voice)
         a_session = menu.addAction("🎙 退出语音会话" if self.voice_session else "🎙 开始语音会话（持续聆听）")
         a_session.triggered.connect(self.toggle_mic)
+        a_aware = menu.addAction("👁 关闭情境感知" if self.cfg.get("awareEnabled") else "👁 开启情境感知（看屏幕给建议）")
+        a_aware.triggered.connect(lambda: self.set_aware_enabled(not self.cfg.get("awareEnabled")))
         a_hide = menu.addAction("▫ 隐藏到托盘")
         a_hide.triggered.connect(self.hide)
         menu.addSeparator()
@@ -1438,6 +1696,7 @@ class PetWindow(QtWidgets.QWidget):
         text = (text or "").strip()
         if not text or self.busy:
             return
+        self.last_user_text = text[:200]
         self.add_transcript("user", text)
         self._show_bubble(text, hold=False)
         self.ask_pet(text, source)
@@ -1900,6 +2159,13 @@ class PetWindow(QtWidgets.QWidget):
             lab = self.face_label
             if lab and lab in FaceCapture.CN:
                 text = "心月狐 · 看见你「%s」" % FaceCapture.CN[lab]
+        if self.state == "idle" and self.cfg.get("awareEnabled"):
+            st = self.aware_state or {}
+            batch = ("情境感知中" if st.get("enabled") else "情境感知待机")
+            if st.get("scene"):
+                text = "心月狐 · %s · %s" % (batch, st["scene"][:14])
+            else:
+                text = "心月狐 · %s" % batch
         f = QFont("Microsoft YaHei UI", 8); p.setFont(f)
         fm = QFontMetrics(f)
         tw = fm.horizontalAdvance(text)
@@ -1980,8 +2246,10 @@ class PetWindow(QtWidgets.QWidget):
 
     def _toolbar_buttons(self, W, H):
         labels = [("mic", "🎙"), ("chat", "💬"), ("voice", "🔊" if self.cfg.get("ttsEngine") != "off" else "🔇"),
-                  ("face", "😊" if self.cfg.get("faceEnabled") else "🙈"), ("settings", "⚙"), ("hide", "▫")]
-        x = W - 44; y = H / 2 - 110
+                  ("face", "😊" if self.cfg.get("faceEnabled") else "🙈"),
+                  ("aware", "👁" if self.cfg.get("awareEnabled") else "🙈"),
+                  ("settings", "⚙"), ("hide", "▫")]
+        x = W - 44; y = H / 2 - 128
         out = []
         for k, lb in labels:
             out.append((k, lb, x, y, 32, 32)); y += 36
@@ -2028,6 +2296,7 @@ def _pet_mouse_press(self, e):
             elif key == "chat": self.open_chat()
             elif key == "voice": self._toggle_voice()
             elif key == "face": self.set_face_enabled(not self.cfg.get("faceEnabled"))
+            elif key == "aware": self.set_aware_enabled(not self.cfg.get("awareEnabled"))
             elif key == "settings": self.open_settings()
             elif key == "hide": self._hide_to_tray()
             e.accept(); return
@@ -2210,6 +2479,26 @@ class SettingsDialog(QtWidgets.QDialog):
         l4.addWidget(self.face_test, 3, 0, 1, 2)
         lay.addWidget(g4)
 
+        g5 = QtWidgets.QGroupBox("情境感知（看屏幕/状态，主动给建议）"); l5 = QtWidgets.QGridLayout(g5)
+        self.aware_on = QtWidgets.QCheckBox("开启情境感知"); self.aware_on.setChecked(bool(pet.cfg.get("awareEnabled")))
+        l5.addWidget(self.aware_on, 0, 0, 1, 2)
+        self.aware_screen = QtWidgets.QCheckBox("实时截屏（画面流，用于看懂当前屏幕）"); self.aware_screen.setChecked(bool(pet.cfg.get("awareScreen", True)))
+        l5.addWidget(self.aware_screen, 1, 0, 1, 2)
+        self.aware_change = QtWidgets.QCheckBox("画面变化大时立即触发建议"); self.aware_change.setChecked(bool(pet.cfg.get("awareChangeTrigger", True)))
+        l5.addWidget(self.aware_change, 2, 0, 1, 2)
+        self.aware_interval = QtWidgets.QSlider(Qt.Horizontal); self.aware_interval.setRange(20, 300); self.aware_interval.setValue(int(pet.cfg.get("awareInterval", 60)))
+        l5.addWidget(QtWidgets.QLabel("评估间隔"), 3, 0); l5.addWidget(self.aware_interval, 3, 1)
+        self.lbl_aware_interval = QtWidgets.QLabel("%d 秒" % self.aware_interval.value())
+        self.aware_interval.valueChanged.connect(lambda v: self.lbl_aware_interval.setText("%d 秒" % v))
+        l5.addWidget(self.lbl_aware_interval, 3, 2)
+        self.aware_hint = QtWidgets.QLabel("开启后会持续读取屏幕画面、前台程序、键鼠活跃度、表情和声音状态；画面会以实时视频流的方式采集并发送给 DeepSeek 生成建议。可随时在此关闭。")
+        self.aware_hint.setStyleSheet("color:#918779; font-size:11px;"); self.aware_hint.setWordWrap(True)
+        l5.addWidget(self.aware_hint, 4, 0, 1, 3)
+        self.aware_test = QtWidgets.QPushButton("📷 现在就看一眼（测试）"); self.aware_test.setObjectName("ghost")
+        self.aware_test.clicked.connect(pet.aware_now_test)
+        l5.addWidget(self.aware_test, 5, 0, 1, 2)
+        lay.addWidget(g5)
+
         btns = QtWidgets.QHBoxLayout()
         save = QtWidgets.QPushButton("保存"); save.clicked.connect(self.save)
         close = QtWidgets.QPushButton("关闭"); close.setObjectName("ghost"); close.clicked.connect(self.close)
@@ -2228,16 +2517,28 @@ class SettingsDialog(QtWidgets.QDialog):
             "faceEnabled": self.face_on.isChecked(),
             "faceAutoSpeak": self.face_speak.isChecked(),
             "faceInterval": self.face_interval.value(),
+            "awareEnabled": self.aware_on.isChecked(),
+            "awareScreen": self.aware_screen.isChecked(),
+            "awareChangeTrigger": self.aware_change.isChecked(),
+            "awareInterval": self.aware_interval.value(),
         }
         key = self.key.text().strip()
         if key:
             patch["apiKey"] = key
         self.pet.apply_settings(patch)
         self.pet.set_face_enabled(patch["faceEnabled"])
+        self.pet.set_aware_enabled(patch["awareEnabled"])
+        self.sync_aware_ui()
 
     def _toggle_voice_session_btn(self):
         self.pet.toggle_voice_session()
         self.sync_voice_session_ui()
+
+    def sync_aware_ui(self):
+        try:
+            self.aware_on.setChecked(bool(self.pet.cfg.get("awareEnabled")))
+        except Exception:
+            pass
 
     def sync_voice_session_ui(self):
         on = self.pet.voice_session

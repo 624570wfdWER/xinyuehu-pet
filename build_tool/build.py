@@ -51,6 +51,7 @@ def check_sources():
         sys.path.insert(0, os.path.join(ROOT, "build_tool"))
     need = [
         ("app_qt/qt_pet.py", "主程序"),
+        ("app_qt/awareness.py", "情境感知模块"),
         ("app/pylib_qt/PySide6/QtWidgets.pyd", "PySide6 运行时"),
         ("app/voice/tts_server.py", "TTS 服务脚本"),
         ("app/voice/stt_server.py", "STT 服务脚本"),
@@ -59,6 +60,7 @@ def check_sources():
         ("app/voice/pylib/cv2", "opencv-python（面部捕捉）"),
         ("app/voice/models/yunet/face_detection_yunet_2023mar.onnx", "YuNet 人脸检测模型"),
         ("app/voice/models/ferplus/emotion-ferplus-8.onnx", "FER+ 表情模型"),
+        ("app/voice/pylib/win32", "pywin32（前台窗口检测）"),
     ]
     miss = [n for n, d in need if not os.path.exists(os.path.join(ROOT, n))]
     if miss:
@@ -92,6 +94,11 @@ def pyinstaller():
         "--exclude-module", "PyQt5", "--exclude-module", "PyQt6", "--exclude-module", "tkinter",
         # 摄像头/表情识别运行依赖（也可由 pip --target 安装）
         "--hidden-import", "cv2", "--hidden-import", "onnxruntime",
+        # 情境感知：前台窗口检测 + 屏抓（Pillow）
+        "--hidden-import", "win32gui", "--hidden-import", "win32process", "--hidden-import", "win32api",
+        "--hidden-import", "pywintypes", "--hidden-import", "psutil",
+        "--hidden-import", "PIL", "--hidden-import", "PIL.Image", "--hidden-import", "PIL.ImageGrab",
+        "--add-data", os.path.join(ROOT, "app_qt", "awareness.py") + os.pathsep + "app_qt",
         os.path.join(ROOT, "app_qt", "qt_pet.py"),
     ]
     r = run(cmd, cwd=ROOT)

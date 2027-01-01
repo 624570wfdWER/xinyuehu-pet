@@ -30,3 +30,7 @@ dist/
 build/
 _tools/
 *.spec
+# 旧版安装器/解压残留
+_internal/
+uninstall.bat
+xinyue_tts_*.mp3
