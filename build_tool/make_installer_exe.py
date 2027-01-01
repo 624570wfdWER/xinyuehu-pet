@@ -74,6 +74,73 @@ def make_shortcut(lnk, target, workdir, icon):
                    creationflags=0x08000000, capture_output=True, timeout=30)
 
 
+def _merge_tree(src, dst, progress, start_pct=72, span_pct=16):
+    """把 src 内容合并复制进 dst：
+    - 保留 dst 中与本程序无关的文件/文件夹，不整目录删除
+    - 同名文件覆盖（先清只读位；被占用时重试，失败明确报出文件）
+    - _internal/ 下新版不再存在的旧文件会在复制完成后清理（保留用户文件）
+    """
+    files = []
+    for root, dirs, names in os.walk(src):
+        for n in names:
+            files.append(os.path.join(root, n))
+    total = max(1, len(files))
+    done = 0
+    for fpath in files:
+        rel = os.path.relpath(fpath, src)
+        target = os.path.join(dst, rel)
+        tdir = os.path.dirname(target)
+        try:
+            os.makedirs(tdir, exist_ok=True)
+        except FileExistsError:
+            raise RuntimeError("无法创建目录（同名文件已存在）：%s" % tdir)
+        if os.path.isdir(target):
+            raise RuntimeError("目标路径是文件夹，无法写入文件：%s" % target)
+        for attempt in range(4):
+            try:
+                if os.path.exists(target):
+                    os.chmod(target, 0o666)
+                shutil.copy2(fpath, target)
+                break
+            except PermissionError:
+                # 被占用/只读：稍等重试（可能刚被 taskkill 结束的进程尚未释放）
+                time.sleep(0.8)
+            except FileNotFoundError:
+                os.makedirs(tdir, exist_ok=True)
+                time.sleep(0.3)
+            except OSError as e:
+                if attempt == 3:
+                    raise RuntimeError("写入失败：%s（%s）" % (rel, e))
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("文件被占用，无法覆盖：%s（请先退出心月狐后重试）" % rel)
+        done += 1
+        if done % 5 == 0 or done == total:
+            pct = start_pct + span_pct * done / total
+            progress(pct, "写入文件 %d%%（%d/%d）" % (int(100 * done / total), done, total))
+    # 清理 _internal 下旧版本残留（仅限新包中不存在的路径）
+    src_files = set(os.path.join(os.path.abspath(dst), os.path.relpath(f, src)) for f in files)
+    internal = os.path.join(dst, "_internal")
+    removed = 0
+    if os.path.isdir(internal):
+        for root, dirs, names in os.walk(internal, topdown=False):
+            for n in names:
+                p = os.path.join(root, n)
+                if os.path.abspath(p) not in src_files:
+                    try:
+                        os.chmod(p, 0o666); os.remove(p); removed += 1
+                    except Exception:
+                        pass
+            for d in dirs:
+                p = os.path.join(root, d)
+                try:
+                    if not os.listdir(p):
+                        os.rmdir(p)
+                except Exception:
+                    pass
+    return removed
+
+
 def do_install(zip_path, install_dir, progress, finish):
     try:
         progress(5, "正在解压安装包...")
@@ -95,10 +162,9 @@ def do_install(zip_path, install_dir, progress, finish):
                 raise RuntimeError("安装包内容不完整")
         progress(72, "写入安装目录...")
         subprocess.run(["taskkill", "/im", APP_EXE, "/f"], creationflags=0x08000000, capture_output=True, timeout=20)
-        time.sleep(0.6)
-        if os.path.isdir(install_dir):
-            shutil.rmtree(install_dir, ignore_errors=True)
-        shutil.copytree(src, install_dir)
+        time.sleep(0.8)
+        os.makedirs(install_dir, exist_ok=True)
+        _merge_tree(src, install_dir, progress)
         progress(90, "创建快捷方式...")
         os.makedirs(START_MENU, exist_ok=True)
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -192,17 +258,29 @@ class Win(QtWidgets.QWidget):
     def browse(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "选择安装位置", self.install_dir if os.path.isdir(self.install_dir) else os.path.dirname(self.install_dir))
         if d:
-            # 若用户选中了父目录，自动追加应用名，避免把整个目录当安装目录
             d = os.path.abspath(d)
+            # 若用户选中了父目录（桌面/下载/文档/Programs），自动追加应用名
             if os.path.basename(d).lower() in ("desktop", "下载", "downloads", "documents", "文档", "programs"):
                 d = os.path.join(d, APP_NAME)
             self.path_edit.setText(d)
             self.install_dir = d
+            sep = os.sep
+            if os.path.exists(os.path.join(d, "uninstall.bat")) and not os.path.exists(os.path.join(d, APP_EXE)):
+                self.hint.setText("⚠ 这个文件夹看起来是上一次的安装目录，但里面没有主程序。继续安装会覆盖其中的同名文件。")
+                self.hint.setStyleSheet("color:#e08a5a;font-size:11px;")
+            elif os.path.exists(os.path.join(d, APP_EXE)):
+                self.hint.setText("检测到已安装的心月狐，将覆盖更新（保留你的设置与记录）。")
+                self.hint.setStyleSheet("color:#e2b76a;font-size:11px;")
+            else:
+                self.hint.setText("可修改路径，或点「更改…」选择文件夹；已有旧版本会被覆盖。")
+                self.hint.setStyleSheet("color:#918779;font-size:11px;")
 
     def start(self):
         self._on_path_changed(self.path_edit.text())
         if not self.install_dir:
             self.status.setText("请填写安装位置。"); return
+        if not os.path.isabs(self.install_dir) or len(self.install_dir) < 4:
+            self.status.setText("请填写完整的安装路径。"); return
         try:
             os.makedirs(self.install_dir, exist_ok=True)
             probe = os.path.join(self.install_dir, ".write_test")
@@ -210,8 +288,14 @@ class Win(QtWidgets.QWidget):
                 f.write("ok")
             os.remove(probe)
         except Exception as e:
-            self.status.setText("该目录不可写：" + str(e))
+            self.status.setText("该目录不可写：" + str(e) + "（请换一个路径或先退出占用该文件夹的程序）")
             return
+        # 开始前确认没有正在运行的心月狐占用文件
+        try:
+            subprocess.run(["taskkill", "/im", APP_EXE, "/f"], creationflags=0x08000000,
+                           capture_output=True, timeout=20)
+        except Exception:
+            pass
         self.path_edit.setEnabled(False); self.browse_btn.setEnabled(False)
         self.btn.setEnabled(False); self.btn.setText("安装中...")
         threading.Thread(target=do_install, args=(self.zip_path, self.install_dir, self.progress, self.finish), daemon=True).start()
@@ -233,10 +317,12 @@ class Win(QtWidgets.QWidget):
         if err:
             self.status.setText("安装失败：" + err)
             self.btn.setText("重试"); self.btn.setEnabled(True)
+            self.path_edit.setEnabled(True); self.browse_btn.setEnabled(True)
             return
+        self.bar.setValue(100)
         self.status.setText("安装完成，正在启动心月狐...")
         try:
-            subprocess.Popen([exe], cwd=INSTALL_DIR, creationflags=0x08000000)
+            subprocess.Popen([exe], cwd=os.path.dirname(exe), creationflags=0x08000000)
         except Exception:
             try:
                 os.startfile(exe)
