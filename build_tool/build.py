@@ -56,6 +56,9 @@ def check_sources():
         ("app/voice/stt_server.py", "STT 服务脚本"),
         ("app/voice/pylib/edge_tts", "edge-tts 依赖"),
         ("app/voice/models/sense-voice/model.int8.onnx", "SenseVoice 模型"),
+        ("app/voice/pylib/cv2", "opencv-python（面部捕捉）"),
+        ("app/voice/models/yunet/face_detection_yunet_2023mar.onnx", "YuNet 人脸检测模型"),
+        ("app/voice/models/ferplus/emotion-ferplus-8.onnx", "FER+ 表情模型"),
     ]
     miss = [n for n, d in need if not os.path.exists(os.path.join(ROOT, n))]
     if miss:
@@ -80,6 +83,15 @@ def pyinstaller():
         "--hidden-import", "PySide6.QtMultimedia",
         "--exclude-module", "PySide6.QtWebEngineCore",
         "--exclude-module", "PySide6.QtWebEngineWidgets",
+        # 这些只在本机开发环境存在（如 torch/torchvision），绝不进包
+        "--exclude-module", "torch", "--exclude-module", "torchvision", "--exclude-module", "torchaudio",
+        "--exclude-module", "triton", "--exclude-module", "llvmlite", "--exclude-module", "numba",
+        "--exclude-module", "transformers", "--exclude-module", "datasets", "--exclude-module", "sklearn",
+        "--exclude-module", "playwright", "--exclude-module", "matplotlib", "--exclude-module", "scipy",
+        "--exclude-module", "pandas", "--exclude-module", "IPython", "--exclude-module", "jupyter",
+        "--exclude-module", "PyQt5", "--exclude-module", "PyQt6", "--exclude-module", "tkinter",
+        # 摄像头/表情识别运行依赖（也可由 pip --target 安装）
+        "--hidden-import", "cv2", "--hidden-import", "onnxruntime",
         os.path.join(ROOT, "app_qt", "qt_pet.py"),
     ]
     r = run(cmd, cwd=ROOT)
